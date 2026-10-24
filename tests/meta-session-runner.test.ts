@@ -26,6 +26,39 @@ const TEST_LLM_CONFIG: LLMConfig = {
     maxTokens: 1024,
 };
 
+it("adapts DSML Meta reads once and returns real observations before completion", async () => {
+    const calls: unknown[][] = [];
+    const sandbox = new MetaSandbox({ conversations: { messages: async (...args: unknown[]) => { calls.push(args); return { messages: ["actual result"] }; } } });
+    const answers = [
+        '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="conversations.messages"><｜｜DSML｜｜ parameter name="chatId" string="true">onebot:group:123</｜｜DSML｜｜ parameter><｜｜DSML｜｜ parameter name="limit" string="false">20</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls><end_turn>',
+        '[SESSION_DIGEST]read finished[/SESSION_DIGEST]<end_turn>',
+    ];
+    const result = await runMetaSession([{ role: "user", content: "read" }], sandbox, [TEST_LLM_CONFIG], {
+        llmCaller: async () => ({ content: answers.shift()!, reasoning: "RAW_DSML_REASONING" }),
+    });
+    assert.equal(result.endReason, "end_turn");
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["onebot:group:123", { limit: 20 }]]);
+    assert.match(result.turns[0].observation!, /actual result/);
+    assert.equal(result.turns.length, 2);
+    assert.doesNotMatch(result.messages[1].content, /DSML/);
+    assert.equal(result.messages[1].reasoning, undefined);
+});
+
+it("rejects malformed Meta DSML even with native code and an end marker", async () => {
+    let executions = 0;
+    const sandbox = new MetaSandbox({ tools: { run: () => { executions++; } } });
+    const raw = '```js\nawait tools.run();\n```\n<｜DSML｜ calls><｜DSML｜ invoke name="todo.set" content="FAKE_COMPLETION" /></｜DSML｜ calls><end_turn>';
+    const result = await runMetaSession([{ role: "user", content: "run" }], sandbox, [TEST_LLM_CONFIG], {
+        llmCaller: async () => ({ content: raw, reasoning: "RAW_DSML_REASONING" }),
+    });
+    assert.equal(result.endReason, "no_code");
+    assert.equal(result.turns.length, 3);
+    assert.equal(executions, 0);
+    assert.ok(result.turns.every(turn => turn.formatError));
+    assert.doesNotMatch(JSON.stringify(result.messages), /FAKE_COMPLETION|RAW_DSML_REASONING/);
+    assert.equal(result.sessionDigest, undefined);
+});
+
 describe("parseMetaResponse", () => {
     it("extracts thinking and the first js code block", () => {
         const parsed = parseMetaResponse([

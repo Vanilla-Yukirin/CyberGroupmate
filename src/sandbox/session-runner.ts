@@ -31,6 +31,7 @@ import { createLogger } from "../core/logger.js";
 import { EventEmitter } from "node:events";
 import { extractApiCalls, getDocLookupMethods } from "./api-intent-extractor.js";
 import { sanitizePromptTimestamps } from "../core/timezone.js";
+import { normalizeDsmlResponse } from "./dsml-compat.js";
 import {
     formatMessageLine,
     normalizeMessageMediaFields,
@@ -342,7 +343,10 @@ function hasUnsupportedToolCall(response: string): boolean {
     // 不依赖载荷格式：JSON、tool_name/function_name，以及单独伪造的结果都不受支持。
     // 拦截独立动作块或成对的调用/结果；普通思考中仅提及标签名不算调用。
     return /(?:^|\n)[ \t]*<tool_(?:call|result)(?=[\s/>])[^>]*>/i.test(actionText)
-        || /<(tool_(?:call|result))(?=[\s/>])[^>]*>[\s\S]*?<\/\1\s*>/i.test(actionText);
+        || /<(tool_(?:call|result))(?=[\s/>])[^>]*>[\s\S]*?<\/\1\s*>/i.test(actionText)
+        // Supported DSML has already been normalized before parsing. Leftover
+        // action tags are invalid; never infer a result from their text.
+        || /(?:^|\n)[ \t]*[<＜][|｜]+DSML[|｜]+\s+(?:calls|invoke|parameter|result)(?=[\s/>＞])[^>＞]*[>＞]/i.test(actionText);
 }
 
 const MAX_TOOL_FORMAT_ERRORS = 3; // 首次错误后最多两次纠正机会。
@@ -351,7 +355,7 @@ const TOOL_FORMAT_ERROR_HISTORY = "[CodeAct 格式错误：本轮生成了不支
 function buildToolFormatObservation(attempt: number): string {
     return [
         `[CodeAct 格式错误 ${attempt}/${MAX_TOOL_FORMAT_ERRORS}] 本轮没有执行代码，也没有发送消息。`,
-        "此环境不解析 <tool_call>（包括 JSON、tool_name/function_name 载荷）或 <tool_result>。调用和结果文本都不会执行，也不是发送回执。请使用 ```typescript 或 ```javascript 代码围栏，按已有 API 签名编写实际代码，并等待运行器返回真实结果。不要把伪调用包在代码围栏里。",
+        "本轮工具协议未通过校验（例如不支持的 tool_call/tool_result，或残缺、未知接口的 DSML）。生成的调用和结果文本不是发送回执。请使用 ```typescript 或 ```javascript 代码围栏，按已有 API 签名编写实际代码，并等待运行器返回真实结果。不要把伪调用包在代码围栏里。",
         '语法示例（只演示代码格式）：\n```typescript\nconsole.log("CodeAct ready");\n```',
         "请重新处理当前任务，不能把生成的调用文本当成执行结果；无需动作时用 SESSION_DIGEST 和 <end_task> 正常结束。",
     ].join("\n");
@@ -663,7 +667,11 @@ export async function runCodeActSession(
             unsubscribePendingAbort?.();
         }
 
-        let rawAssistantText = llmResponse.content;
+        // Validate the whole output before first-code-block truncation. A mixed
+        // native/DSML response must not execute one action and hide the other.
+        const dsml = normalizeDsmlResponse(llmResponse.content, "session");
+        let rawAssistantText = dsml.response;
+        if (dsml.method) log.info("DSML action adapted to CodeAct", { sessionId, turn: turnNum, method: dsml.method });
 
         // ─── 检测 <end_task> 显式终止标记 ───
         let hasEndTurn = rawAssistantText.includes(END_TURN_MARKER);
@@ -692,7 +700,7 @@ export async function runCodeActSession(
         messages.push({
             role: "assistant",
             content: assistantText,
-            ...(llmResponse.reasoning ? { reasoning: llmResponse.reasoning } : {}),
+            ...(!dsml.method && !dsml.error && llmResponse.reasoning ? { reasoning: llmResponse.reasoning } : {}),
         });
 
         // ─── 解析 response ───
@@ -720,13 +728,13 @@ export async function runCodeActSession(
         });
 
         // 使用解析器已剥离可执行代码后的文本，代码里的字符串不是工具协议。
-        if (hasUnsupportedToolCall(thinking)) {
+        if (dsml.error || hasUnsupportedToolCall(thinking)) {
             toolFormatErrors++;
-            turn.formatError = "Unsupported tool-call or tool-result text; no code executed in this turn";
+            turn.formatError = dsml.error ?? "Unsupported tool-call or tool-result text; no code executed in this turn";
             turns.push(turn);
             // 保留 turn/LLM 日志中的原始输出；工作上下文不积累错误 assistant 示例或推理。
             messages[messages.length - 1] = { role: "assistant", content: TOOL_FORMAT_ERROR_HISTORY };
-            const observation = buildToolFormatObservation(toolFormatErrors);
+            const observation = buildToolFormatObservation(toolFormatErrors) + (dsml.error ? `\n${dsml.error}` : "");
             messages.push({ role: "user", content: observation });
             emitProgress({ turn: turnNum, phase: "observation", executionOutput: observation, isProcessing: true });
             log.warn("Unsupported CodeAct tool-call format", { sessionId, turn: turnNum, attempt: toolFormatErrors });

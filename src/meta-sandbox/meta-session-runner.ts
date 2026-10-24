@@ -7,6 +7,7 @@ import type { ContextManifest } from "../context-engine/types.js";
 import { codeActEvents, type CodeActProgressEvent } from "../sandbox/session-runner.js";
 import { extractApiCalls, getDocLookupMethods } from "../sandbox/api-intent-extractor.js";
 import { sanitizePromptTimestamps } from "../core/timezone.js";
+import { normalizeDsmlResponse } from "../sandbox/dsml-compat.js";
 
 const log = createLogger("meta-session");
 
@@ -14,6 +15,7 @@ const DEFAULT_MAX_TURNS = 10;
 const DEFAULT_CODE_TIMEOUT_MS = 30_000;
 const MAX_CONSECUTIVE_NO_CODE_RESPONSES = 3;
 const NO_CODE_HISTORY = "[Meta runner: this response contained neither runnable code nor <end_turn>; no action was executed in this turn. Original output is available in the LLM log.]";
+const DSML_ERROR_HISTORY = "[Meta runner: invalid DSML action; no action was executed in this turn. Original output is available in the LLM log.]";
 const END_TURN_MARKER = "<end_turn>";
 const META_SANDBOX_OBSERVATION_MARKER = "[MetaSandbox observation]";
 const CODE_FENCE_LANGS = "typescript|ts|javascript|js";
@@ -272,10 +274,12 @@ export async function runMetaSession(
                 timeoutMs: config.llmTimeoutMs,
                 ...(config.contextManifest ? { contextManifest: config.contextManifest } : {}),
             });
-            let assistantMessage = response.content.trim();
-            let parsed = parseMetaResponse(assistantMessage);
+            const dsml = normalizeDsmlResponse(response.content, "meta");
+            let assistantMessage = dsml.response.trim();
+            let parsed = dsml.error ? { thinking: assistantMessage, code: undefined } : parseMetaResponse(assistantMessage);
+            if (dsml.method) log.info("DSML action adapted to Meta CodeAct", { sessionId, turn, method: dsml.method });
             const hasCode = Boolean(parsed.code);
-            let hasEndTurn = assistantMessage.includes(END_TURN_MARKER);
+            let hasEndTurn = !dsml.error && assistantMessage.includes(END_TURN_MARKER);
             if (hasCode && hasEndTurn) {
                 log.info("Meta session response included code and end_turn; end_turn is ignored until a later pure-text turn", {
                     sessionId,
@@ -293,18 +297,18 @@ export async function runMetaSession(
 
             const invalidResponse = !parsed.code && !hasEndTurn;
             if (invalidResponse) {
-                turnRecord.formatError = "No runnable code or <end_turn>";
+                turnRecord.formatError = dsml.error ?? "No runnable code or <end_turn>";
             }
 
             turns.push(turnRecord);
             const assistantHistoryContent = invalidResponse
-                ? NO_CODE_HISTORY
+                ? (dsml.error ? DSML_ERROR_HISTORY : NO_CODE_HISTORY)
                 : buildAssistantHistoryContent(assistantMessage);
             if (assistantHistoryContent) {
                 messages.push({
                     role: "assistant",
                     content: assistantHistoryContent,
-                    ...(!invalidResponse && response.reasoning ? { reasoning: response.reasoning } : {}),
+                    ...(!invalidResponse && !dsml.method && response.reasoning ? { reasoning: response.reasoning } : {}),
                 });
             }
             syncMetaCodeActState(sessionId, messages, turns, true);
@@ -326,6 +330,15 @@ export async function runMetaSession(
                     messages.push({ role: "user", content: observation });
                     log.warn(error, { sessionId, turn });
                     return finalize("no_code", error);
+                }
+
+                if (dsml.error) {
+                    const observation = `[MetaSandbox observation] ${dsml.error}. No action executed. Use one supported JavaScript code block with the documented API; unfinished work is not complete.`;
+                    turnRecord.observation = observation;
+                    messages.push({ role: "user", content: observation });
+                    syncMetaCodeActState(sessionId, messages, turns, true);
+                    emitMetaProgress(sessionId, { turn, phase: "observation", executionOutput: observation, isProcessing: true });
+                    continue;
                 }
 
                 if (turn === 1) {

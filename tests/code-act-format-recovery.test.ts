@@ -23,6 +23,10 @@ const unsupportedOutputs = [
     ["standalone tool_result", fakeReceipt],
     ["inline tool_result", "The result is: " + fakeReceipt.replaceAll("\n", " ")],
     ["mixed-case tags with attributes", '<Tool_Call id="fake">{"name":"onebot.sendText"}</Tool_Call>\n' + fakeReceipt],
+    ["DSML", '<｜DSML｜ calls>\n<｜DSML｜ invoke name="javascript">\nawait onebot.sendText("onebot:group:123", "FAKE-ID");\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'],
+    ["double-bar DSML", '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="bash">FAKE-ID</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'],
+    ["fullwidth DSML", '＜｜DSML｜ calls＞\n＜｜DSML｜ invoke name="javascript"＞FAKE-ID＜/｜DSML｜ invoke＞\n＜/｜DSML｜ calls＞'],
+    ["ASCII DSML", '<|DSML| invoke name="javascript">FAKE-ID</|DSML| invoke>'],
 ] as const;
 
 function setup(t: TestContext, answers: string[], maxTurns = 15) {
@@ -108,6 +112,28 @@ it("recovers from XML to real code and reports exactly one confirmed send", asyn
     assert.equal(callback.sentMessages?.[0].messageId, "receipt-1");
     const engine = new ContextEngine("success-callback");
     engine.register(metaCallbacksProvider);
+});
+
+it("executes a compatible DSML send once, waits for its result, and saves canonical code", async t => {
+    const raw = '<｜DSML｜ calls><｜DSML｜ invoke name="onebot.sendText"><｜DSML｜ parameter name="chatId" string="true">onebot:group:123</｜DSML｜ parameter><｜DSML｜ parameter name="text">test message</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>\n<end_task>';
+    const { executor, task, executed, requests, sessionPath } = setup(t, [raw, done]);
+    const callback = await executor.execute(task);
+    assert.equal(callback.status, "COMPLETED");
+    assert.equal(requests.length, 2);
+    assert.deepEqual(executed, ['await onebot.sendText("onebot:group:123", "test message");']);
+    assert.equal(callback.sentMessages?.length, 1);
+    assert.equal(callback.sentMessages?.[0].messageId, "receipt-1");
+    assert.ok(!JSON.stringify(requests[1]).includes("DSML"));
+    assert.ok(!readFileSync(sessionPath, "utf8").includes("｜DSML｜"));
+});
+
+it("rejects DSML after a native code block before the first-block truncation can hide it", async t => {
+    const raw = '```js\nawait onebot.sendText("onebot:group:123", "test message");\n```\n<｜DSML｜ calls><｜DSML｜ invoke name="onebot"></｜DSML｜ invoke></｜DSML｜ calls>\n<end_task>';
+    const { executor, task, executed } = setup(t, Array(3).fill(raw));
+    const callback = await executor.execute(task);
+    assert.equal(callback.status, "ERROR");
+    assert.deepEqual(executed, []);
+    assert.deepEqual(callback.sentMessages ?? [], []);
 });
 
 it("does not accept a fake tool call as successful completion even when it includes end_task", async t => {
@@ -199,6 +225,9 @@ it("allows fenced, inline and blockquoted tool examples and an intentional no-ac
         "The result example is ``<tool_result>`example`</tool_result>``.",
         "Quoted example:\n" + example.split("\n").map(line => "> " + line).join("\n"),
         "No action is needed. A tool_callback field and a <tool_result_note> are ordinary text.",
+        'DSML example only: `<｜DSML｜ calls>not an action</｜DSML｜ calls>`.',
+        '> <｜DSML｜ invoke name="javascript">quoted example</｜DSML｜ invoke>',
+        'Example only:\n```xml\n<｜DSML｜ calls>\nnot an action\n</｜DSML｜ calls>\n```',
         done,
     ];
     const { executor, task, requests, executed } = setup(t, answers);
@@ -211,7 +240,7 @@ it("allows fenced, inline and blockquoted tool examples and an intentional no-ac
 });
 
 it("allows tool marker strings inside executable code", async t => {
-    const code = 'console.log("<tool_result>documentation</tool_result>");';
+    const code = 'console.log("<tool_result>documentation</tool_result>", "<｜DSML｜ calls>example</｜DSML｜ calls>");';
     const { executor, task, executed } = setup(t, ["```javascript\n" + code + "\n```", done]);
     const callback = await executor.execute(task);
     assert.equal(callback.status, "COMPLETED");
