@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { assertManagedBilibiliMcp } from "./managed-bilibili-policy.js";
 import { relative, resolve } from "node:path";
 import { ensureCompositeId, getGroupModelKey, getPlatform, isValidCompositeChatId } from "../core/chat-id.js";
 import {
@@ -1175,6 +1176,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         }
         if (method === "mcp.call") {
             const [serverName, toolName, toolArgs] = args as [string, string, Record<string, unknown> | undefined];
+            assertManagedBilibiliMcp(serverName, toolArgs ?? {});
             return mcpBridge.call(serverName, toolName, toolArgs ?? {});
         }
 

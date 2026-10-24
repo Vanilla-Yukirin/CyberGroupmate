@@ -75,6 +75,32 @@ function setup(t: TestContext, answers: string[], maxTurns = 15) {
     return { executor, task, requests, executed, sessionPath };
 }
 
+it('allows one completion-only pass after the final executed action without repeating the send', async t => {
+    const code = 'await onebot.sendText("onebot:group:123", "test message");';
+    const {executor, task, requests, executed, sessionPath} = setup(t, ['```typescript\n'+code+'\n```', done], 1);
+    const result = await executor.execute(task);
+    assert.equal(result.status, 'COMPLETED');
+    assert.equal(requests.length, 2);
+    assert.deepEqual(executed, [code]);
+    assert.equal(result.sentMessages?.length, 1);
+    assert.match(requests[1].messages.at(-1)!.content, /收尾专用轮/);
+    assert.equal(JSON.parse(readFileSync(sessionPath, 'utf8')).executionRecords.at(-1).endReason, 'end_turn');
+});
+
+it('never executes extra code in the completion-only pass', async t => {
+    const first = 'console.log("already executed");';
+    const extra = 'await onebot.sendText("onebot:group:123", "must not send");';
+    const {executor, task, executed, requests} = setup(t, ['```ts\n'+first+'\n```', '```ts\n'+extra+'\n```\n'+done], 1);
+    const result = await executor.execute(task);
+    assert.equal(result.status, 'ERROR');assert.equal(requests.length, 2);
+    assert.deepEqual(executed, [first]);assert.deepEqual(result.sentMessages ?? [], []);
+});
+
+it('does not treat an unmarked final summary as completion', async t => {
+    const {executor, task, requests} = setup(t, ['```ts\nconsole.log("done");\n```', 'done'], 1);
+    assert.equal((await executor.execute(task)).status, 'ERROR');assert.equal(requests.length, 2);
+});
+
 it("ends a repeated XML loop after two recovery attempts, preserves zero-send facts and excludes bad examples from restored history", async t => {
     const { executor, task, requests, executed, sessionPath } = setup(t, [xml, xml, xml, done]);
     const callback = await executor.execute(task);

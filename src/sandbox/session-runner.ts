@@ -565,7 +565,14 @@ export async function runCodeActSession(
     }
 
     try {
-    for (let turnNum = 0; turnNum < effectiveMaxTurns; turnNum++) {
+    for (let turnNum = 0; turnNum <= effectiveMaxTurns; turnNum++) {
+        const finalizationOnly = turnNum === effectiveMaxTurns;
+        if (finalizationOnly) {
+            // A last-turn execution needs one observation-only completion pass.
+            // This never extends the action budget and never executes model code.
+            if (!turns.at(-1)?.executionResults.length) break;
+            messages.push({ role: "user", content: "[收尾专用轮：操作预算已用尽] 只依据已有执行结果，用纯文本 [SESSION_DIGEST] 写明实际完成、失败和未完成事项，再输出 <end_task>。本轮不能执行代码、调用工具、发消息或增加轮次。accepted 只表示平台受理，超时或未知结果不得当作未发送。不得补发或重复执行。" });
+        }
         // ─── 层 2: turn 间消息注入 ───
         if (pendingMessagesDrain) {
             const drained = await pendingMessagesDrain();
@@ -715,6 +722,13 @@ export async function runCodeActSession(
             usage: llmResponse.usage,
         };
 
+        if (finalizationOnly && (codeBlocks.length > 0 || dsml.error || hasUnsupportedToolCall(thinking) || !hasEndTurn || !hasSessionDigest(thinking))) {
+            turn.formatError = "Finalization-only turn requires a plain digest and end marker; no code was executed";
+            turns.push(turn);
+            messages.push({ role: "user", content: turn.formatError });
+            break;
+        }
+
         // ─── Debug: 输出本轮的思考和代码 ───
         log.debug(`Turn ${turnNum}: thinking`, { text: thinking, hasEndTurn });
 
@@ -809,7 +823,7 @@ export async function runCodeActSession(
                 turnStatus += `\n[💡 JS 顶层变量和函数会在本次 task 的 turn 间保留；task 结束后清理。需要跨 task / remind 保留的状态请存入 ctx 对象]`;
             }
             if (remaining === 0) {
-                turnStatus += `\n[⚠ 这是最后一轮，请确保在本轮内完成所有必要操作并发送最终回复]`;
+                turnStatus += `\n[⚠ 操作轮次已用尽；只能依据已有结果收尾，不能继续调用工具]`;
             } else if (remaining === 1) {
                 turnStatus += `\n[⚠ 仅剩 1 轮，请尽快完成操作]`;
             }
@@ -1011,7 +1025,7 @@ export async function runCodeActSession(
             turnStatus += `\n[💡 JS 顶层变量和函数会在本次 task 的 turn 间保留；task 结束后清理。需要跨 task / remind 保留的状态请存入 ctx 对象]`;
         }
         if (remaining === 0) {
-            turnStatus += `\n[⚠ 这是最后一轮，请确保在本轮内完成所有必要操作并发送最终回复]`;
+            turnStatus += `\n[⚠ 操作轮次已用尽；下一轮仅允许纯文本 SESSION_DIGEST 和 <end_task>，不会执行代码]`;
         } else if (remaining === 1) {
             turnStatus += `\n[⚠ 仅剩 1 轮，请尽快完成操作]`;
         }

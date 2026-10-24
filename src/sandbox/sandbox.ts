@@ -20,6 +20,7 @@ import { loadConfig } from "../core/config.js";
 import { getAgentSkillScriptDirs } from "./skill-loader.js";
 import * as pty from "node-pty";
 import { normalizeProgrammaticTimestamps } from "../core/timezone.js";
+import { assertManagedBilibiliShell } from "./managed-bilibili-policy.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -711,6 +712,7 @@ export class Sandbox extends EventEmitter {
      * 结果末尾附加 [cwd: /current/path]。
      */
     async executeShell(command: string, timeout: number = 30000): Promise<ExecutionResult> {
+        assertManagedBilibiliShell(command);
         let tab = this.ptyTabs.get("default");
         if (!tab) {
             try {
@@ -937,6 +939,7 @@ export class Sandbox extends EventEmitter {
         command: string,
         opts?: { tabId?: string; idleTimeout?: number; maxDuration?: number },
     ): Promise<{ tabId: string }> {
+        assertManagedBilibiliShell(command);
         if (!command || !command.trim()) {
             throw new Error("shell.runBackground: command 不能为空");
         }
@@ -1123,6 +1126,7 @@ export class Sandbox extends EventEmitter {
     }
 
     sendShellInput(input: string, tabId?: string): void {
+        assertManagedBilibiliShell(input);
         const id = tabId || "default";
         const tab = this.ptyTabs.get(id);
         if (!tab) {
