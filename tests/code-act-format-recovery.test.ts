@@ -136,6 +136,18 @@ it("rejects DSML after a native code block before the first-block truncation can
     assert.deepEqual(callback.sentMessages ?? [], []);
 });
 
+it("deduplicates a native/DSML pair before the runner executes or saves it", async t => {
+    const dsml = '<｜DSML｜ calls><｜DSML｜ invoke name="onebot.sendText"><｜DSML｜ parameter name="chatId">onebot:group:123</｜DSML｜ parameter><｜DSML｜ parameter name="text">test message</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>';
+    const raw = '```javascript\nawait onebot.sendText("onebot:group:123", "test message");\n```\n<｜｜DSML｜｜ calls>\n' + dsml;
+    const { executor, task, executed, requests, sessionPath } = setup(t, [raw, done]);
+    const callback = await executor.execute(task);
+    assert.equal(callback.status, "COMPLETED");
+    assert.equal(requests.length, 2);
+    assert.deepEqual(executed, ['await onebot.sendText("onebot:group:123", "test message");']);
+    assert.equal(callback.sentMessages?.length, 1);
+    assert.doesNotMatch(readFileSync(sessionPath, "utf8"), /｜DSML｜/);
+});
+
 it("does not accept a fake tool call as successful completion even when it includes end_task", async t => {
     const { executor, task, executed } = setup(t, Array(3).fill(xml + "\n" + done));
     const callback = await executor.execute(task);

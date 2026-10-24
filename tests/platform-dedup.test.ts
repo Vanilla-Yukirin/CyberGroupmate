@@ -4,6 +4,9 @@ import type { CapabilityRegistryEnv } from "../src/sandbox/capability-registry.j
 import { createDiscordClientProxy } from "../src/sandbox/modules/discord/index.js";
 import { createOneBotClientProxy } from "../src/sandbox/modules/onebot/index.js";
 import { createTelegramClientProxy } from "../src/sandbox/modules/telegram/index.js";
+import { runInNewContext } from "node:vm";
+import { normalizeDsmlResponse } from "../src/sandbox/dsml-compat.js";
+import { parseResponse } from "../src/sandbox/session-runner.js";
 
 type SendTextClient = {
     sendText(chatId: string, text: string): Promise<unknown>;
@@ -59,6 +62,33 @@ const cases: PlatformCase[] = [
 ];
 
 describe("platform proxy duplicate tracking", () => {
+    for (const platform of cases.filter(p => p.name !== "discord")) {
+        it(`preserves ${platform.name} successful-send dedup if the second mixed action fails and the model repeats it`, async () => {
+            const attempts: string[] = [], successes: string[] = [];
+            let failSecond = true;
+            const env: CapabilityRegistryEnv = {
+                ctx: {}, emitOutput() {}, notifyHost() {}, requestInput: async () => "",
+                printToHost() {}, spawnTask() {}, killTask() {}, listTasks: () => [],
+                callHost: async (method, args = []) => {
+                    assert.equal(method, platform.sendMethod);
+                    const text = String(args[1]); attempts.push(text);
+                    if (text === "second" && failSecond) { failSecond = false; throw new Error("send failed before delivery"); }
+                    successes.push(text); return platform.successPayload(args);
+                },
+            };
+            const client = platform.createProxy(env, new Map());
+            const raw = `\`\`\`javascript\nawait ${platform.sendMethod}(${JSON.stringify(platform.chatId)}, "first");\n\`\`\`\n`
+                + `<｜DSML｜ calls><｜DSML｜ invoke name="${platform.sendMethod}"><｜DSML｜ parameter name="chatId">${platform.chatId}</｜DSML｜ parameter><｜DSML｜ parameter name="text">second</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>`;
+            const normalized = normalizeDsmlResponse(raw, "session");
+            assert.equal(normalized.error, undefined);
+            const code = parseResponse(normalized.response).codeBlocks[0].code;
+            const execute = () => runInNewContext(`(async () => { ${code} })()`, { [platform.name]: client });
+            await assert.rejects(execute, /send failed before delivery/);
+            await execute();
+            assert.deepEqual(attempts, ["first", "second", "second"]);
+            assert.deepEqual(successes, ["first", "second"], "the first delivered message must not be sent again on retry");
+        });
+    }
     for (const platform of cases) {
         it(`records ${platform.name} text only after host send succeeds`, async () => {
             const outputs: string[] = [];
