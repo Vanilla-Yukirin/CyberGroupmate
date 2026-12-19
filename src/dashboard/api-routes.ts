@@ -38,7 +38,8 @@ import { getPlatform } from "../core/chat-id.js";
 import { releaseChatFromFilter, shouldDropInbound } from "../core/inbound-filter.js";
 import { resolveBackfillConfig } from "../adapter/backfill.js";
 import { extractAnimatedStickerFrames } from "../core/vision-processor.js";
-import type { MainAgentGlobalState, SchedulerEvent, SessionDigestEntry } from "../subagent/types.js";
+import type { RecentMessageEntry } from "../memory-v2/types.js";
+import type { AttentionRecentMessage, MainAgentGlobalState, SchedulerEvent, SessionDigestEntry } from "../subagent/types.js";
 import { createCronApi, createReminderApi } from "../meta-sandbox/meta-api/scheduler.js";
 import { createTodoApi } from "../meta-sandbox/meta-api/todo.js";
 
@@ -444,6 +445,21 @@ function requiredString(value: unknown, fieldName: string): string {
     return text;
 }
 
+export function toReleasedRecentMessage(message: RecentMessageEntry): AttentionRecentMessage {
+    return {
+        messageId: message.messageId,
+        userId: message.userId,
+        displayName: message.displayName,
+        text: message.text,
+        timestamp: message.timestamp,
+        replyToMessageId: message.replyToMessageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
+        mediaType: message.mediaType,
+        mediaInfo: message.mediaInfo,
+    };
+}
+
 export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Router {
     const router = Router();
 
@@ -637,16 +653,7 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 const sub = deps.subagentManager.getOrCreate(chatId);
                 const queueEntry = sub.buildQueueEntry("DIRECT_ADDRESS");
                 queueEntry.newMessageCount = history.length;
-                queueEntry.recentMessages = history.map((message) => ({
-                    messageId: message.messageId,
-                    userId: message.userId,
-                    displayName: message.displayName,
-                    text: message.text,
-                    timestamp: message.timestamp,
-                    replyToMessageId: message.replyToMessageId,
-                    mediaType: message.mediaType,
-                    mediaInfo: message.mediaInfo,
-                }));
+                queueEntry.recentMessages = history.map(toReleasedRecentMessage);
                 queueEntry.directAddressMessageIds = history.map((message) => message.messageId);
                 queueEntry.directAddressUserIds = [...new Set(history.map((message) => message.userId).filter(Boolean))];
 
@@ -721,10 +728,12 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 }
             }
 
+            const topicSelectCols = "t.id, t.pipeline_topic_id, t.label, t.summary, t.keywords, t.participants, t.message_ids, t.sentiment, t.started_at, t.ended_at";
+
             // 2) FTS5 search
             try {
                 const ftsRows = db.prepare(`
-                    SELECT t.* FROM topics t
+                    SELECT ${topicSelectCols} FROM topics t
                     INNER JOIN topics_fts fts ON t.rowid = fts.rowid
                     WHERE topics_fts MATCH ? AND t.chat_id = ?
                     ORDER BY t.started_at DESC LIMIT 20
@@ -745,13 +754,20 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 }
             } catch { /* FTS5 not available, fall through */ }
 
-            // 3) LIKE fallback (if FTS5 yielded nothing)
+            // 3) LIKE fallback (仅扫描该会话最新 2000 条话题，避免冷盘全表扫描)
             if (results.length === 0) {
                 try {
                     const likePattern = `%${query}%`;
                     const likeRows = db.prepare(`
-                        SELECT * FROM topics
-                        WHERE chat_id = ? AND (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)
+                        SELECT id, pipeline_topic_id, label, summary, keywords, participants, message_ids, sentiment, started_at, ended_at
+                        FROM (
+                            SELECT id, pipeline_topic_id, label, summary, keywords, participants, message_ids, sentiment, started_at, ended_at
+                            FROM topics
+                            WHERE chat_id = ?
+                            ORDER BY started_at DESC
+                            LIMIT 2000
+                        )
+                        WHERE (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)
                         ORDER BY started_at DESC LIMIT 20
                     `).all(chatId, likePattern, likePattern, likePattern) as Record<string, unknown>[];
                     for (const row of likeRows) {
@@ -787,39 +803,86 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
         const pipelineTopics = sub ? sub.topicRegistry.getByChat(chatId) : [];
         const pipelineIds = new Set(pipelineTopics.map((t: any) => t.id));
 
-        // 2) Historical topics from SQLite (all time, no 7-day limit)
+        // 2) Historical topics from SQLite (SQL 层分页 + 排除 embedding BLOB，避免拉全群上万行)
         const db = (deps.memory as any).db;
-        let historyTopics: any[] = [];
         if (db) {
             try {
-                const rows = db.prepare(
-                    "SELECT * FROM topics WHERE chat_id = ? ORDER BY started_at DESC"
-                ).all(chatId) as Record<string, unknown>[];
-                historyTopics = rows.map((row: Record<string, unknown>) => ({
-                    id: row.id, pipelineTopicId: row.pipeline_topic_id,
-                    label: row.label, summary: row.summary,
-                    state: row.ended_at ? "ARCHIVED" : "ACTIVE",
-                    keywords: fromJSONSafe(row.keywords as string),
-                    participants: fromJSONSafe(row.participants as string),
-                    messageRange: { messageIds: fromJSONSafe(row.message_ids as string) },
-                    sentiment: row.sentiment, startedAt: row.started_at, endedAt: row.ended_at,
+                const totalHistory = Number(
+                    (db.prepare("SELECT COUNT(*) AS cnt FROM topics WHERE chat_id = ?").get(chatId) as { cnt?: number } | undefined)?.cnt ?? 0
+                );
+                let overlapCount = 0;
+                const pipelineIdList = [...pipelineIds];
+                if (pipelineIdList.length > 0) {
+                    const placeholders = pipelineIdList.map(() => "?").join(", ");
+                    overlapCount = Number(
+                        (db.prepare(
+                            `SELECT COUNT(*) AS cnt FROM topics WHERE chat_id = ? AND pipeline_topic_id IN (${placeholders})`
+                        ).get(chatId, ...pipelineIdList) as { cnt?: number } | undefined)?.cnt ?? 0
+                    );
+                }
+
+                // 仅需拉取足以覆盖 [0, offset + limit] 归并排序窗口的历史行（排除 pipeline 中已存在的重复项）
+                const fetchLimit = offset + limit + pipelineIdList.length;
+                const excludeClause = pipelineIdList.length > 0
+                    ? `AND (pipeline_topic_id IS NULL OR pipeline_topic_id NOT IN (${pipelineIdList.map(() => "?").join(", ")}))`
+                    : "";
+                const rows = db.prepare(`
+                    SELECT id, pipeline_topic_id, label, summary, keywords, participants, message_ids, sentiment, started_at, ended_at
+                    FROM topics
+                    WHERE chat_id = ? ${excludeClause}
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                `).all(chatId, ...pipelineIdList, fetchLimit) as Record<string, unknown>[];
+
+                const allTopics: Record<string, unknown>[] = pipelineTopics.map((t: any) => ({
+                    ...serializeTopic(t),
+                    source: "pipeline",
+                    startedAt: t.startedAt ?? t.createdAt,
                 }));
-            } catch { }
-        } else {
-            // Fallback to getTopicsSince if db not directly accessible
-            const since = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString();
-            try { historyTopics = deps.memory.getTopicsSince(chatId, since); } catch { }
+
+                for (const row of rows) {
+                    allTopics.push({
+                        id: row.id,
+                        label: row.label,
+                        summary: row.summary,
+                        state: row.ended_at ? "ARCHIVED" : "ACTIVE",
+                        keywords: fromJSONSafe(row.keywords as string),
+                        participantIds: fromJSONSafe(row.participants as string),
+                        messageIds: fromJSONSafe(row.message_ids as string),
+                        sentiment: row.sentiment,
+                        startedAt: row.started_at,
+                        endedAt: row.ended_at,
+                        source: "history",
+                    });
+                }
+
+                allTopics.sort((a, b) => {
+                    const ta = a.startedAt ? new Date(a.startedAt as string | number).getTime() : 0;
+                    const tb = b.startedAt ? new Date(b.startedAt as string | number).getTime() : 0;
+                    return tb - ta;
+                });
+
+                const total = Math.max(allTopics.length, totalHistory + pipelineTopics.length - overlapCount);
+                const paginated = allTopics.slice(offset, offset + limit);
+
+                res.json({
+                    topics: paginated,
+                    total,
+                    hasMore: offset + limit < total,
+                });
+                return;
+            } catch { /* fallback below */ }
         }
 
-        // Merge: pipeline topics first, then history topics not already in pipeline
-        const allTopics: Record<string, unknown>[] = pipelineTopics.map((t: any) => {
-            const hist = historyTopics.find((h: any) => h.pipelineTopicId === t.id);
-            return {
-                ...serializeTopic(t),
-                source: "pipeline",
-                startedAt: t.startedAt ?? t.createdAt,
-            };
-        });
+        // Fallback to getRecentTopics if db not directly accessible
+        let historyTopics: any[] = [];
+        try { historyTopics = deps.memory.getRecentTopics(chatId, offset + limit + pipelineTopics.length); } catch { }
+
+        const allTopics: Record<string, unknown>[] = pipelineTopics.map((t: any) => ({
+            ...serializeTopic(t),
+            source: "pipeline",
+            startedAt: t.startedAt ?? t.createdAt,
+        }));
 
         for (const h of historyTopics) {
             if (h.pipelineTopicId && pipelineIds.has(h.pipelineTopicId)) continue;
@@ -838,7 +901,6 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
             });
         }
 
-        // Sort by startedAt descending (most recent first)
         allTopics.sort((a, b) => {
             const ta = a.startedAt ? new Date(a.startedAt as string | number).getTime() : 0;
             const tb = b.startedAt ? new Date(b.startedAt as string | number).getTime() : 0;
@@ -872,9 +934,12 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
             const db = (deps.memory as any).db;
             if (!db) { res.status(500).json({ error: "db not available" }); return; }
 
-            // Query topic by id or pipeline_topic_id
+            // Query topic by id or pipeline_topic_id (排除 embedding BLOB)
             const topicRow = db.prepare(
-                "SELECT * FROM topics WHERE id = ? OR pipeline_topic_id = ?"
+                `SELECT id, pipeline_topic_id, chat_id, label, summary, key_points, participants, keywords,
+                        message_ids, message_count, started_at, ended_at, sentiment, related_topic_ids,
+                        was_engaged, intervention_count, associated_memories, callback_potential, created_at, updated_at
+                 FROM topics WHERE id = ? OR pipeline_topic_id = ?`
             ).get(topicId, topicId) as Record<string, unknown> | undefined;
 
             if (!topicRow) {
@@ -943,6 +1008,9 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
         if (!chatId) { res.status(400).json({ error: "chatId required" }); return; }
         const sub = deps.subagentManager.get(chatId);
         if (!sub) { res.status(404).json({ error: "chat not found" }); return; }
+        // 手动注入视为立即意图：结算进行中的 post-task window 并解除 block，
+        // 让信号直接进入 accumulator（窗口已收集的内容随合并 callback 照常投递）。
+        const windowFlushed = deps.postTaskWindows?.forceFlush(chatId, "dashboard-enqueue") ?? false;
         deps.accumulator.ingest(0, {
             chatId,
             source: "DIRECT_ADDRESS",
@@ -951,13 +1019,19 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
             pressure: Number(priority) || 0,
         });
         bridge.broadcast({ type: "queue:update", timestamp: new Date().toISOString(), data: deps.accumulator.getSnapshot() });
-        log.info("手动注入 accumulator", { chatId, priority, note: typeof note === "string" ? note.slice(0, 200) : undefined });
-        res.json({ ok: true });
+        log.info("手动注入 accumulator", {
+            chatId,
+            priority,
+            windowFlushed,
+            note: typeof note === "string" ? note.slice(0, 200) : undefined,
+        });
+        res.json({ ok: true, windowFlushed, parked: deps.accumulator.isBlocked(chatId) });
     });
 
     router.post("/queue/boost", (req, res) => {
         const { chatId, amount } = req.body;
         if (!chatId) { res.status(400).json({ error: "chatId required" }); return; }
+        const windowFlushed = deps.postTaskWindows?.forceFlush(chatId, "dashboard-boost") ?? false;
         deps.accumulator.ingest(0, {
             chatId,
             source: "DIRECT_ADDRESS",
@@ -966,7 +1040,7 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
             pressure: Number(amount) || 20,
         });
         bridge.broadcast({ type: "queue:update", timestamp: new Date().toISOString(), data: deps.accumulator.getSnapshot() });
-        res.json({ ok: true });
+        res.json({ ok: true, windowFlushed, parked: deps.accumulator.isBlocked(chatId) });
     });
 
     router.delete("/queue/:chatId", (req, res) => {
@@ -1130,17 +1204,18 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
     });
 
     // ─── Memory: User / Group ───
-    router.get("/memory/user/:userId", async (req, res) => {
+    router.get("/memory/user/:userId", (req, res) => {
         try {
             const userId = req.params.userId;
             const chatId = qs(req.query.chatId) || undefined;
             const identity = deps.memory.getPersonIdentity(userId);
-            let profiles: unknown[] = [];
-            if (chatId) {
-                profiles = deps.memory.getProfilesForChat(chatId).filter((p: any) => p.userId === userId);
-            }
-            const facts = await deps.memory.recall(userId, { maxResults: 20 });
-            res.json({ identity, profiles, facts });
+            const globalProfile = deps.memory.getPersonProfile(userId);
+            const profiles = chatId
+                ? deps.memory.getProfilesForChat(chatId).filter((p: any) => p.userId === userId)
+                : deps.memory.getProfilesForUser(userId);
+            // 按 subject 索引精确查用户事实，避免拿 userId 触发全库 topics_vec 语义 KNN
+            const facts = deps.memory.listCoreFacts({ subject: userId, limit: 20 }).items;
+            res.json({ identity, globalProfile, profiles, facts });
         } catch (err) {
             res.status(500).json({ error: String(err) });
         }

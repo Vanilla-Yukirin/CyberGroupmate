@@ -49,7 +49,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { shouldCompact, compact as contextManagerCompact, forceTrim as contextManagerForceTrim } from "../memory-v2/context-manager.js";
+import { shouldCompact, compact as contextManagerCompact, forceTrim as contextManagerForceTrim, estimateMessagesTokens, estimateTokens } from "../memory-v2/context-manager.js";
 import { DEFAULT_BANNED_WORDS } from "../core/banned-words.js";
 import { registerPendingMessageSignal, type PendingMessageSignal } from "../sandbox/send-interrupt.js";
 
@@ -140,6 +140,8 @@ function formatPendingMessageLine(message: PostTaskReactionMessage, stickerDescr
         timestamp: message.timestamp,
         replyTo: message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined,
         replyToMsgId: message.replyToMessageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
         mediaType: message.mediaType,
         mediaInfo: message.mediaInfo,
     }, {
@@ -168,6 +170,8 @@ function formatPendingMessages(messages: PostTaskReactionMessage[], stickerDescr
             timestamp: message.timestamp,
             replyTo: message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined,
             replyToMsgId: message.replyToMessageId,
+            threadId: message.threadId,
+            rootId: message.rootId,
             mediaType: message.mediaType,
             mediaInfo: message.mediaInfo,
         }, { includeMediaTags: true, stickerDescriptionLookup })
@@ -245,15 +249,19 @@ export function getPlatformExecutionGuidance(platform: string): string {
     if (platform !== "feishu") return "";
     return [
         "## Feishu 使用约定",
+        "有话题标记的消息用 feishu.getThreadMessages(chatId, threadId, { sortType: 'asc' }) 读前文。续页传返回的 threadId、pageToken 和 sortType。首页 rootMessage 为根消息，null 表示撤回，省略表示根消息未知。回复必须带 replyToMessageId，默认跟随目标消息话题；显式 replyInThread:false 回主频道。",
+        "feishu.getChat(chatId) 返回 chatMode、groupMessageType 和平台无关的 threading 拓扑。threading.policy='topic_only' 表示话题群或话题形式群；需要主动发起新讨论时调用 feishu.createTopic(chatId, text, { mentions })，普通群会拒绝而不会退化成主频道消息。成功回执必须包含 threadId。",
         "只向当前任务绑定的 chatId（feishu:oc_x）发送；消息 ID 使用原始 om_x，用户 ID 使用 feishu:ou_x，不凭昵称猜 ID。",
         'await feishu.sendText(chatId, "正文", { replyToMessageId: "om_x", replyInThread: true, mentions: [{ userId: "feishu:ou_x", displayName: "名字" }] }); 可省略 options；replyInThread 必须有 replyToMessageId。文本含提及编码后最多 20 KiB。',
         'await feishu.sendMedia(chatId, { type: "photo", path: "media/image.png", caption: "说明" }, { replyToMessageId: "om_x" }); type 支持 photo/document/audio/video，可选 fileName 和音视频 duration；path 必须是 workspace 内本地文件，图片最多 10 MiB，其他文件最多 30 MiB。',
         'sendMessage 支持飞书原生 text/post/interactive/share_chat/share_user；getHistory 获取当前会话历史。合并转发消息会展开为 text 和 forwardedMessages；飞书不支持下载其中子消息的媒体资源，因此不会暴露这些附件的下载引用。',
+        "sendText 发送的是飞书 text 消息，markdown 不会渲染；需要 markdown 或富文本排版时，改用 sendMessage(chatId, \"post\", ...)（content 用 { tag: \"md\", text: ... } 节点）或 interactive 卡片，adapter 不会自动转换。",
         '收到 sticker 时可用 mediaInfo.sendableFileId（或 fileId）调用 sendSticker；飞书不允许机器人上传任意新表情包。sendTemplateCard/updateTemplateCard 使用卡片模板；sendCard/updateCard/patchCard/streamCardText 使用 CardKit，动态更新需对同一 messageId 使用递增 sequence。',
-        'card.action.trigger 和消息表情增删会作为普通 nc.message 输入，原始 action/context 或 emoji 位于 payload.platformData；可按 replyToMessageId 找到被操作的消息。callApi(chatId, action, { path, params, data }) 开放消息编辑/撤回/转发/已读查询、表情、Pin、群资料、成员、管理员和群菜单，参数保持飞书 SDK 形状。',
+        'card.action.trigger 和消息表情增删会作为普通 nc.message 输入，原始 action/context 或 emoji 位于 payload.platformData；可按 replyToMessageId 找到被操作的消息。callApi(chatId, action, { path, params, data }) 开放消息编辑/撤回/转发/已读查询、表情、Pin、群资料、成员、管理员、群菜单、群发言权限（chatModeration.get/update）、群公告和群置顶（chatTopNotice.putTopNotice/deleteTopNotice），参数保持飞书 SDK 形状。群公告分两代：旧版 doc 用 chatAnnouncement.get/patch（patch 只支持旧版格式）；新版 docx 用 chatAnnouncementBlock.list 读块、chatAnnouncementBlock.batchUpdate 改块、chatAnnouncementBlockChildren.create/batchDelete 增删块。',
         "caption 是单独的回复消息，不是媒体正文。主回执只确认媒体成功；只有 additionalMessages 中的成功 messageId 才确认说明文字已发出。captionError 表示媒体成功、说明失败，不要为重发说明而重发媒体。null 表示被拦截，不能说已发送。",
         "回执 senderUserId、mentions、replyToMessageId、rootId、threadId 是实际发送上下文；自己的发言不等于他人或 bot 回应。完成任务前区分已发送、部分失败、对方是否回应，不虚构成功或已读。",
-        "feishu.getMessage(chatId, messageId) / getChat(chatId) 查询消息和会话；downloadMedia(fileId, chatId?, messageId?, uniqueFileId?) 返回 Downloads 内路径，可交给 vision.see(path)。",
+        "feishu.getMessage(chatId, messageId) / getChat(chatId) / getChatMembers(chatId) 查询消息、会话和群成员（不含机器人成员，member_total 为 -1 时 memberTotalIsExact=false）；getChatMenu(chatId) 读群菜单（仅 chat_mode=group）；getChatAnnouncement(chatId) 读群公告，自动兼容旧版 doc（返回 content）和新版 docx（返回 text + blocks）；getBotInfo() 返回机器人自己的 open_id、app_id 和名称；searchMessages(query, { filter }) 走飞书原生搜索，需要应用开通 search:message 权限，未开通会返回 99991672 和申请链接；downloadMedia(fileId, chatId?, messageId?, uniqueFileId?) 返回 Downloads 内路径，可交给 vision.see(path)。",
+        "feishu.leaveChat(chatId) 让机器人主动退群（飞书允许机器人随时移出自己，群被 mute 也能退）。退群后会话缓存会清空，后续不要再向该 chatId 发送消息。",
         "Feishu 不提供机器人 typing，也不允许机器人把收到的消息标为已读；但 message.readUsers 可以查询机器人自己 7 天内发送消息的已读用户。不要虚构输入状态或已读。发送未提供 uuid 时系统每次操作生成一个，不自动重试。",
     ].join("\n");
 }
@@ -343,8 +351,21 @@ function formatThinkingPlaceholder(reason: string): string {
     return `本次思考过程：\n\`\`\`text\n${reason}\n\`\`\``;
 }
 
-function isExecutorTaskPrompt(content: string): boolean {
-    return content.startsWith("═══ ") && content.includes(EXECUTOR_FOOTER_TEXT);
+/** 任务 prompt 的 scope 标记：结构化标识任务 prompt 消息，替代内容嗅探 */
+const EXECUTOR_TASK_SCOPE = "executor-task";
+
+/**
+ * 判断一条 session 消息是否为 executor 任务 prompt。
+ *
+ * 优先用 scope 元数据（新数据在组装出站消息时打标）；
+ * 旧持久化数据没有 scope，退回内容识别——用 includes 匹配 header 行，
+ * 兼容 session digests 等早期 section 排在 "═══ taskId ═══" 之前的渲染顺序
+ * （startsWith 判断在 digests 存在时永远不命中，导致旧任务 prompt 从不折叠）。
+ */
+function isExecutorTaskPromptMessage(msg: Pick<SessionMessage, "role" | "content" | "scope">): boolean {
+    if (msg.role !== "user") return false;
+    if (msg.scope === EXECUTOR_TASK_SCOPE) return true;
+    return msg.content.includes("═══ ") && msg.content.includes(EXECUTOR_FOOTER_TEXT);
 }
 
 function collapseExecutorTaskPrompt(content: string): string {
@@ -356,7 +377,8 @@ function collapseExecutorTaskPrompt(content: string): string {
 
 function findLatestExecutorTaskPromptIndex(messages: SessionMessage[]): number {
     for (let index = messages.length - 1; index >= 0; index--) {
-        if (messages[index]?.role === "user" && isExecutorTaskPrompt(messages[index].content)) {
+        const msg = messages[index];
+        if (msg && isExecutorTaskPromptMessage(msg)) {
             return index;
         }
     }
@@ -383,6 +405,8 @@ export interface SessionMessage {
     role: "system" | "user" | "assistant";
     content: string;
     timestamp: string;
+    /** 与 ChatMessage.scope 同义；当前用于标记 executor 任务 prompt（executor-task） */
+    scope?: string;
     /** 与 assistant turn 一起持久化的 provider 原生推理状态。 */
     reasoning?: ChatMessage["reasoning"];
 }
@@ -400,6 +424,31 @@ export interface SessionExecutionRecord {
 
 const SESSION_MESSAGE_ID_RE = /\[msgId:([^\]\r\n]+)\]/g;
 
+// ─── Layer-1 compact 摘要的体积上限 ───
+// 实测事故：198 次任务累积的已见 msgId 跨度让 rebuildCompactedInteractionHistory
+// 从 memory 拉回 2295 条消息、23 万字符塞进一条 compact 消息——摘要比被压缩的
+// 历史还大，直接把请求顶到窗口之外。这两道上限保证 compact 产物有界。
+
+/** 重建交互历史最多取最近 N 条消息 */
+const COMPACT_REBUILD_MAX_MESSAGES = 200;
+/** 重建交互历史的 token 预算，超预算截断保留首尾 */
+const COMPACT_REBUILD_MAX_TOKENS = 6000;
+/** compact 摘要中最多保留最近 N 条 execution record 摘要 */
+const COMPACT_RECORD_SUMMARY_LIMIT = 30;
+
+/** 把文本截断到 token 预算内（保留首尾、中间省略）；供 compact 摘要等需要硬上限的文本使用 */
+export function truncateTextToTokenBudget(text: string, maxTokens: number): string {
+    const tokens = estimateTokens(text);
+    if (tokens <= maxTokens) return text;
+    const ratio = maxTokens / tokens;
+    const keepChars = Math.max(80, Math.floor(text.length * ratio) - 60);
+    if (keepChars >= text.length) return text;
+    const headChars = Math.floor(keepChars * 0.6);
+    const tailChars = keepChars - headChars;
+    const omitted = text.length - keepChars;
+    return `${text.slice(0, headChars)}\n…[已截断：省略 ${omitted} 字]…\n${text.slice(text.length - tailChars)}`;
+}
+
 function extractSeenMessageIds(messages: SessionMessage[]): string[] {
     const ids: string[] = [];
     for (const msg of messages) {
@@ -411,12 +460,19 @@ function extractSeenMessageIds(messages: SessionMessage[]): string[] {
     return ids;
 }
 
+/** 模型漂移输出的 <｜DSML｜…> 伪 XML 不能进 compact——会被当 few-shot 持续复刻（2026-11-07 根因日记）。 */
+function stripPseudoToolXml(text: string): string {
+    const cut = text.search(/[<＜]\/?[|｜]+\s*DSML[|｜]+/i);
+    return (cut >= 0 ? text.slice(0, cut) : text).trim();
+}
+
 function formatExecutionRecordForCompact(rec: SessionExecutionRecord): string | null {
     const sentPart = rec.sentMessages.length > 0
         ? `\n  已发消息: ${rec.sentMessages.map(m => `"${m.text.length > 80 ? m.text.slice(0, 80) + '...' : m.text}"`).join(" / ")}`
         : "";
-    const thinkingPart = rec.thinkingSummary
-        ? `\n  思路: ${rec.thinkingSummary.slice(0, 200)}`
+    const cleanedThinking = rec.thinkingSummary ? stripPseudoToolXml(rec.thinkingSummary) : "";
+    const thinkingPart = cleanedThinking
+        ? `\n  思路: ${cleanedThinking.slice(0, 200)}`
         : "";
 
     if (!sentPart && !thinkingPart && rec.endReason === "end_turn") {
@@ -598,10 +654,11 @@ export class CodeActExecutor {
         return this.session.map((msg, index) => ({
             role: msg.role,
             content: sanitizePromptTimestamps(
-                msg.role === "user" && isExecutorTaskPrompt(msg.content) && index !== latestTaskPromptIndex
+                isExecutorTaskPromptMessage(msg) && index !== latestTaskPromptIndex
                     ? collapseExecutorTaskPrompt(msg.content)
                     : msg.content,
             ),
+            ...(msg.scope ? { scope: msg.scope } : {}),
             ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
             ...(index === this.session.length - 1 ? { cacheBreakpoint: true } : {}),
         }));
@@ -745,16 +802,18 @@ export class CodeActExecutor {
      * 无 LLM 的强制裁剪兜底：只留本来就要保留的尾部，
      * 本来要被 compact 掉的部分直接丢弃。
      */
-    private forceTrimSession(reason: string): void {
+    private forceTrimSession(reason: string, overheadTokens = 0): void {
         const targetSessionConfig = resolveComponentProfiles("session")[0];
         const chatMessages: ChatMessage[] = this.session.map(m => ({
             role: m.role,
             content: m.content,
+            ...(m.scope ? { scope: m.scope } : {}),
             ...(m.reasoning ? { reasoning: m.reasoning } : {}),
         }));
         const trimmed = contextManagerForceTrim(chatMessages, undefined, {
             targetLlmConfig: targetSessionConfig,
             reason,
+            overheadTokens,
         });
 
         if (trimmed.dropped === 0 && !trimmed.truncated) {
@@ -771,6 +830,7 @@ export class CodeActExecutor {
         this.session = trimmed.messages.map(m => ({
             role: m.role as SessionMessage["role"],
             content: m.content,
+            ...(m.scope ? { scope: m.scope } : {}),
             timestamp,
         }));
         this.lastCompactedAt = timestamp;
@@ -943,12 +1003,43 @@ export class CodeActExecutor {
             messages.push(...this.buildSessionHistoryMessages(isContinuation));
         }
 
-        // 当前任务 prompt 放在最后（路径 A 时附加图片）
+        // 当前任务 prompt 放在最后（路径 A 时附加图片）。
+        // scope 标记用于之后从 session 历史中识别任务 prompt（折叠 ephemeral 部分）。
         messages.push({
             role: "user",
             content: taskPrompt,
+            scope: EXECUTOR_TASK_SCOPE,
             ...(imageParts.length > 0 ? { imageParts } : {}),
         });
+
+        // ─── 出站消息预检（system + 历史 + 本次任务 prompt 的完整语料）───
+        // needsCompaction 只看 this.session；system prompt（含 apiTypeDefs）和
+        // context-engine 渲染的任务 prompt 不在内，预检通过不代表第一个请求在窗口内。
+        // 这里按完整出站消息检查，超窗时先压缩历史并重建历史段（system 与任务 prompt 不变）。
+        const sessionProfile = resolveComponentProfiles("session")[0];
+        const overheadTokens = estimateMessagesTokens([messages[0], messages[messages.length - 1]]);
+        if (shouldCompact(messages, undefined, sessionProfile)) {
+            log.warn("executeWithSandbox: 出站消息超过上下文预算，先压缩 session 历史", {
+                chatId: this.chatId,
+                taskId: task.taskId,
+                outboundMessages: messages.length,
+                overheadTokens,
+            });
+            try {
+                await this.compactSession(overheadTokens);
+            } catch (err) {
+                log.error("executeWithSandbox: compactSession 失败，改为强制裁剪", {
+                    chatId: this.chatId,
+                    error: String(err),
+                });
+                this.forceTrimSession("executeWithSandbox 出站消息预检 compactSession 异常", overheadTokens);
+            }
+            // this.session 已被压缩，重建出站消息中的历史段
+            messages.splice(1, messages.length - 2, ...this.buildSessionHistoryMessages(isContinuation));
+            // 压缩改变了持久化状态，必须在首个请求前落盘
+            // （与 prepareSessionForExecution 的"先持久化再请求"约定一致）
+            this.saveSession();
+        }
 
         // ═══ Fix 1: 注册 SentMessageCollector ═══
         // 清空 pending buffer（层 1 已经刷新了 recentMessages，此处 drain 掉残留）
@@ -1047,6 +1138,7 @@ export class CodeActExecutor {
             this.session.push({
                 role: msg.role as "system" | "user" | "assistant",
                 content: sanitizePromptTimestamps(msg.content),
+                ...(msg.scope ? { scope: msg.scope } : {}),
                 ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
                 timestamp: new Date().toISOString(),
             });
@@ -1095,7 +1187,7 @@ export class CodeActExecutor {
                 .filter((t: any) => t.role === "assistant" && t.content)
                 .map((t: any) => t.content)
                 .join("\n") || undefined,
-            sentMessages: sentCollector.allSent.map(m => ({ messageId: m.messageId, text: m.text, timestamp: m.timestamp })),
+            sentMessages: sentCollector.allSent.map(m => ({ messageId: m.messageId, text: m.text, timestamp: m.timestamp, threadId: m.threadId, rootId: m.rootId })),
             tokensUsed: (sessionResult as any).tokensUsed ?? undefined,
             error: sessionResult.error,
             durationMs,
@@ -1137,6 +1229,10 @@ export class CodeActExecutor {
     private buildAvailableStickers(task: CodeActReplyTask): Array<{ emoji?: string; emojis?: string[]; description: string; uniqueFileId: string }> | undefined {
         if (!this.memory) return undefined;
 
+        // 与 adapter 层的发送拦截保持同一语义：disallow_all 不提供贴纸；allow_listed 仅已启用；allow_all 不过滤
+        const stickerSendingMode = this.visionConfig?.stickerSendingMode ?? "allow_all";
+        if (stickerSendingMode === "disallow_all") return undefined;
+
         const suggestedEmojis = task.decisions.flatMap(decision => decision.suggestedEmojis ?? []);
         if (suggestedEmojis.length === 0) return undefined;
 
@@ -1146,7 +1242,8 @@ export class CodeActExecutor {
         const sendableStickers: Array<{ emoji?: string; emojis?: string[]; description: string; uniqueFileId: string }> = [];
 
         for (const match of matches) {
-            if (!match.enabled || seen.has(match.uniqueFileId)) continue;
+            if (seen.has(match.uniqueFileId)) continue;
+            if (stickerSendingMode === "allow_listed" && !match.enabled) continue;
             const filePath = this.mediaDownloader?.getExistingPath(match.uniqueFileId);
             if (!filePath || filePath.toLowerCase().endsWith(".webm")) continue;
 
@@ -1352,6 +1449,8 @@ export class CodeActExecutor {
                 text: message.text,
                 timestamp: message.timestamp,
                 replyTo: replyTo ?? (replyToMsgId ? `msg#${replyToMsgId}` : undefined),
+                threadId: message.threadId,
+                rootId: message.rootId,
                 replyToUserId,
                 replyToMsgId,
                 replyToText,
@@ -1494,6 +1593,8 @@ export class CodeActExecutor {
                         ? (replyTo ?? `msg#${m.replyToMessageId}`)
                         : undefined,
                     replyToMsgId: m.replyToMessageId ?? undefined,
+                    threadId: m.threadId,
+                    rootId: m.rootId,
                     replyToText,
                     mediaType: m.mediaType ?? undefined,
                     mediaInfo: m.mediaInfo ?? undefined,
@@ -1704,7 +1805,18 @@ export class CodeActExecutor {
 
         if (messages.length === 0) return null;
 
-        const formatted = this.formatMemoryMessagesForHistory(messages);
+        // 已见 msgId 的首尾跨度可能覆盖上千条消息，无上限的重建会让
+        // compact 摘要本身超出窗口。只保留最近 COMPACT_REBUILD_MAX_MESSAGES 条，
+        // 再按 token 预算截断（保留首尾）。
+        if (messages.length > COMPACT_REBUILD_MAX_MESSAGES) {
+            messages = messages.slice(-COMPACT_REBUILD_MAX_MESSAGES);
+            source += `；截取最近 ${messages.length} 条`;
+        }
+
+        const formatted = truncateTextToTokenBudget(
+            this.formatMemoryMessagesForHistory(messages),
+            COMPACT_REBUILD_MAX_TOKENS,
+        );
         if (!formatted) return null;
 
         log.info("compactSession: 已从 memory 重建交互历史", {
@@ -1755,6 +1867,8 @@ export class CodeActExecutor {
                 timestamp: msg.timestamp,
                 replyTo,
                 replyToMsgId: msg.replyToMessageId,
+                threadId: msg.threadId,
+                rootId: msg.rootId,
                 replyToText,
                 mediaType: msg.mediaType,
                 mediaInfo: msg.mediaInfo,
@@ -1775,14 +1889,14 @@ export class CodeActExecutor {
      * 调用 context-manager.compact() 生成 LLM Context Briefing，
      * 支持话题保护和 reply chain 保护。
      */
-    private async compactSession(): Promise<void> {
+    private async compactSession(overheadTokens = 0): Promise<void> {
         const keep = Math.max(4, Math.floor(this.config.maxSessionMessages * 0.4));
         // 条数不够时跳过 Layer 1，但仍要走 Layer 2 的 token 预算检查
         // （少量超大消息同样会撑爆窗口）。
         if (this.session.length > keep) {
             this.compactSessionLayer1(keep);
         }
-        await this.compactSessionLayer2();
+        await this.compactSessionLayer2(overheadTokens);
     }
 
     /** Layer 1: 结构化快速 compact（无 LLM） */
@@ -1791,9 +1905,9 @@ export class CodeActExecutor {
         const recentMessages = this.session.slice(-keep);
 
         // ═══ Layer 1: 结构化快速 compact ═══
-        // 从 executionRecords 构建摘要
+        // 从 executionRecords 构建摘要（只带最近的，全量会让摘要失控）
         const recordSummaries: string[] = [];
-        for (const rec of this.executionRecords) {
+        for (const rec of this.executionRecords.slice(-COMPACT_RECORD_SUMMARY_LIMIT)) {
             const summary = formatExecutionRecordForCompact(rec);
             if (summary) recordSummaries.push(summary);
         }
@@ -1850,40 +1964,47 @@ export class CodeActExecutor {
      * compact 路由缺失或摘要模型不可用时不能就此放弃：否则 session 永久超窗，
      * 之后每次 LLM 调用都会因为 context 过长而失败。此时退化为强制裁剪。
      */
-    private async compactSessionLayer2(): Promise<void> {
+    private async compactSessionLayer2(overheadTokens = 0): Promise<void> {
         const sessionConfigs = resolveComponentProfiles("session");
         const compactConfigs = resolveComponentProfiles("compact");
         const targetSessionConfig = sessionConfigs[0];
         const chatMessages: ChatMessage[] = this.session.map(m => ({
             role: m.role,
             content: m.content,
+            ...(m.scope ? { scope: m.scope } : {}),
             ...(m.reasoning ? { reasoning: m.reasoning } : {}),
         }));
-        if (!shouldCompact(chatMessages, undefined, targetSessionConfig)) {
+        if (!shouldCompact(chatMessages, undefined, targetSessionConfig, overheadTokens)) {
             return;
         }
 
         log.info("compactSession Layer 2: token 仍超预算", {
             chatId: this.chatId,
             messageCount: chatMessages.length,
+            overheadTokens,
             hasCompactProfile: compactConfigs.length > 0,
         });
 
         if (compactConfigs.length === 0) {
-            this.forceTrimSession("未配置 compact 模型路由");
+            this.forceTrimSession("未配置 compact 模型路由", overheadTokens);
             return;
         }
 
         try {
             const compacted = await contextManagerCompact(chatMessages, compactConfigs, undefined, {
                 targetLlmConfig: targetSessionConfig,
+                overheadTokens,
             });
             this.session = compacted.map(m => ({
                 role: m.role as SessionMessage["role"],
                 content: m.content,
+                ...(m.scope ? { scope: m.scope } : {}),
                 ...(m.reasoning ? { reasoning: m.reasoning } : {}),
                 timestamp: new Date().toISOString(),
             }));
+            // LLM compact 丢弃了历史中的已提交 sections，delta 追踪随之失效，
+            // 必须重置（与 Layer 1 行为一致），否则下次 render 会漏发增量。
+            this.contextEngine.ledger.reset();
             log.info("compactSession Layer 2 完成", {
                 chatId: this.chatId,
                 afterMessages: this.session.length,
@@ -1893,7 +2014,7 @@ export class CodeActExecutor {
                 chatId: this.chatId,
                 error: String(err),
             });
-            this.forceTrimSession(`compact 模型调用失败：${String(err).slice(0, 160)}`);
+            this.forceTrimSession(`compact 模型调用失败：${String(err).slice(0, 160)}`, overheadTokens);
         }
     }
 }

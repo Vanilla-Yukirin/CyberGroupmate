@@ -49,6 +49,10 @@ const FEISHU_WRITE_ACTIONS = new Set([
     "chat.update", "chat.delete", "chatMembers.create", "chatMembers.delete", "chatMembers.meJoin",
     "chatManagers.addManagers", "chatManagers.deleteManagers", "chatMenuTree.create", "chatMenuTree.delete",
     "chatMenuTree.sort", "chatMenuItem.patch",
+    "chatModeration.update", "chatAnnouncement.patch",
+    "chatAnnouncementBlock.batchUpdate", "chatAnnouncementBlockChildren.create",
+    "chatAnnouncementBlockChildren.batchDelete",
+    "chatTopNotice.putTopNotice", "chatTopNotice.deleteTopNotice",
 ]);
 
 export interface ManagedEnvPlan {
@@ -142,10 +146,45 @@ function decodeFeishuMediaReadTarget(fileId: unknown): string {
     }
 }
 
+/**
+ * 消息搜索按应用可见范围检索，不像其它读取接口那样自带 chat_id 归属。
+ * 这里把范围收窄到绑定会话：请求了别的会话直接拒绝，其余情况一律改写成绑定会话，
+ * 避免空数组或非数组形式被飞书当作「不加会话过滤」。
+ */
+function scopeFeishuSearchToBoundChat(args: unknown[], boundChatId: string): void {
+    const bound = normalizeFeishuReadChatId(boundChatId);
+    const rawOptions = args[1];
+    if (rawOptions !== undefined && (rawOptions === null || typeof rawOptions !== "object" || Array.isArray(rawOptions))) {
+        throw new Error("Feishu searchMessages options must be an object");
+    }
+    const options = (rawOptions ?? {}) as Record<string, unknown>;
+    const rawFilter = options.filter;
+    if (rawFilter !== undefined && (rawFilter === null || typeof rawFilter !== "object" || Array.isArray(rawFilter))) {
+        throw new Error("Feishu searchMessages filter must be an object");
+    }
+    const filter = (rawFilter ?? {}) as Record<string, unknown>;
+    const requested = filter.chat_ids === undefined ? [] : (Array.isArray(filter.chat_ids) ? filter.chat_ids : [filter.chat_ids]);
+    for (const id of requested) {
+        if (normalizeFeishuReadChatId(id) !== bound) {
+            throw new Error(
+                `[Sandbox privacy] feishu.searchMessages only allows reads from the bound chat (${boundChatId}); ` +
+                "use memory or dispatch for cross-chat access."
+            );
+        }
+    }
+    filter.chat_ids = [bound];
+    if (rawFilter === undefined) options.filter = filter;
+    if (rawOptions === undefined) args[1] = options;
+}
+
 function getFeishuReadTarget(method: string, args: unknown[]): string | undefined {
-    if (method === "feishu.getMessage" || method === "feishu.getHistory" || method === "feishu.getChat") {
+    if (method === "feishu.getMessage" || method === "feishu.getHistory" || method === "feishu.getThreadMessages" || method === "feishu.getChat"
+        || method === "feishu.getChatMembers" || method === "feishu.getChatMenu"
+        || method === "feishu.getChatAnnouncement") {
         return normalizeFeishuReadChatId(args[0]);
     }
+    if (method === "feishu.searchMessages") return undefined;
+    if (method === "feishu.getBotInfo") return undefined;
     if (method === "feishu.sendSticker") return decodeFeishuMediaReadTarget(args[1]);
     if (method === "feishu.callApi") {
         const action = String(args[1] ?? "");
@@ -155,6 +194,7 @@ function getFeishuReadTarget(method: string, args: unknown[]): string | undefine
         if ([
             "message.readUsers", "messageReaction.list", "messageReaction.batchQuery", "pin.list",
             "chat.link", "chatMembers.get", "chatMembers.isInChat",
+            "chatModeration.get", "chatAnnouncement.get", "chatAnnouncementBlock.list", "chatMenuTree.get",
         ].includes(action)) return normalizeFeishuReadChatId(args[0]);
         return undefined;
     }
@@ -560,9 +600,22 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         let _policy: PolicyContext | undefined;
         const policy = (): PolicyContext => (_policy ??= buildPolicyContext(chatId, memory));
 
-        const adapter = adapters.find((item) => item.canHandle(method));
+        const replyRoute = method === "feishu.resolveReplyRoute";
+        const authorizationMethod = replyRoute ? String(args[2] ?? "") : method;
+        if (replyRoute) {
+            if (!/^feishu\.send(?:Text|Message|Media|Sticker|TemplateCard|Card)$/.test(authorizationMethod)) {
+                throw new Error("Feishu reply route requires a supported send method");
+            }
+            normalizeFeishuReadChatId(args[0]);
+        }
+        const adapter = adapters.find((item) => item.canHandle(authorizationMethod));
+        if (replyRoute && (!adapter || adapter.platform !== "feishu" || !adapter.getWriteMethods().includes(authorizationMethod))) {
+            throw new Error("Feishu reply route requires an available send method");
+        }
         if (adapter) {
             if (adapter.platform === "feishu") {
+                // 搜索按应用可见范围检索，不像其它读取接口自带 chat 归属，先收窄到绑定会话。
+                if (method === "feishu.searchMessages") scopeFeishuSearchToBoundChat(args, chatId);
                 const target = getFeishuReadTarget(method, args);
                 if (target !== undefined) {
                     if (isExplicitReadBlocked(target, policy())) {
@@ -577,7 +630,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                 }
             }
             // 提取一次写目标，R2 隔离与全局严格开关共用。
-            const writeTarget = getRestrictedWriteTarget(method, args, adapter);
+            const writeTarget = getRestrictedWriteTarget(authorizationMethod, args, adapter);
             const externalTarget = writeTarget != null && !isSelfTarget(writeTarget)
                 && chatId !== "__background__" && isValidCompositeChatId(chatId)
                 ? ensureCompositeId(getPlatform(chatId), String(writeTarget))
@@ -585,18 +638,27 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
 
             // R2 写隔离：私密会话内容不得外发（始终生效，独立于 restrictAdapterWritesToBoundChat 全局开关）。
             if (externalTarget) {
-                assertEgressAllowed("egress-write", method, externalTarget, policy());
+                assertEgressAllowed("egress-write", authorizationMethod, externalTarget, policy());
             }
             // 全局严格开关：限制写操作只能发往绑定 chat。
             if (isBoundChatWriteRestrictionEnabled()) {
                 if (chatId === "__background__") {
-                    enforceBackgroundWriteRestriction(method, args, adapter);
+                    enforceBackgroundWriteRestriction(authorizationMethod, args, adapter);
                 } else if (externalTarget && externalTarget !== chatId) {
                     throw new Error(
                         `[Sandbox 安全限制] ${method} 被拦截：当前 sandbox 绑定 chat=${chatId}，` +
                         `不允许向 chat=${externalTarget} 发送消息。`
                     );
                 }
+            }
+            if (replyRoute) {
+                // Only expose routing metadata after the corresponding send's authorization.
+                const parent = await adapter.handleCall("feishu.getMessage", [args[0], args[1]]);
+                if (!parent || typeof parent !== "object" || Array.isArray(parent)) {
+                    throw new Error("Feishu reply route requires parent message metadata");
+                }
+                const threadId = (parent as Record<string, unknown>).threadId;
+                return typeof threadId === "string" && threadId.length > 0;
             }
             await applyInterruptibleHumanizedDelay(adapter, method, args);
             return adapter.handleCall(method, args);
@@ -897,12 +959,15 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             const ctx = policy();
             // R1（显式 target）：显式请求其它私密会话的消息记录 → 直接拦截返回空。
             if (options?.chatId && isExplicitReadBlocked(options.chatId, ctx)) return [];
-            const rows = memory.searchMessages(query, {
+            const searchOpts = {
                 ...options,
                 after: timestampInputToIso(options?.after) ?? undefined,
                 before: timestampInputToIso(options?.before) ?? undefined,
                 chatId: options?.chatId ?? chatId,
-            });
+            };
+            const rows = memory.searchMessagesAsync
+                ? await memory.searchMessagesAsync(query, searchOpts)
+                : memory.searchMessages(query, searchOpts);
             return scrubRowsByVisibility(rows, (r) => r.chatId, ctx, method).kept;
         }
         if (method === "memory.getUserProfile") {
@@ -1028,10 +1093,23 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                     const ctx = policy();
                     const rawFacts = options?.scope === "topics"
                         ? []
-                        : scrubFactsByVisibility(memory.vectorSearchFacts(queryEmbedding, limit), ctx, method).kept;
+                        : scrubFactsByVisibility(
+                            memory.vectorSearchFactsAsync
+                                ? await memory.vectorSearchFactsAsync(queryEmbedding, limit)
+                                : memory.vectorSearchFacts(queryEmbedding, limit),
+                            ctx,
+                            method,
+                        ).kept;
                     const rawTopics = options?.scope === "facts"
                         ? []
-                        : scrubRowsByVisibility(memory.vectorSearchTopics(queryEmbedding, limit, topicChatId), (t) => t.chatId, ctx, method).kept;
+                        : scrubRowsByVisibility(
+                            memory.vectorSearchTopicsAsync
+                                ? await memory.vectorSearchTopicsAsync(queryEmbedding, limit, topicChatId)
+                                : memory.vectorSearchTopics(queryEmbedding, limit, topicChatId),
+                            (t) => t.chatId,
+                            ctx,
+                            method,
+                        ).kept;
                     const factResults = rawFacts.map((fact) => ({
                         type: "fact" as const,
                         content: `[${fact.subject} · ${fact.category}] ${fact.content}`,

@@ -27,6 +27,8 @@ const unsupportedOutputs = [
     ["double-bar DSML", '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="bash">FAKE-ID</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'],
     ["fullwidth DSML", '＜｜DSML｜ calls＞\n＜｜DSML｜ invoke name="javascript"＞FAKE-ID＜/｜DSML｜ invoke＞\n＜/｜DSML｜ calls＞'],
     ["ASCII DSML", '<|DSML| invoke name="javascript">FAKE-ID</|DSML| invoke>'],
+    ["inline truncated DSML", 'Trying this now: <｜ DSML｜invoke name="javascript" FAKE-ID'],
+    ["inline fullwidth DSML result", 'Received: ＜｜｜DSML｜｜ result＞FAKE-ID'],
 ] as const;
 
 function setup(t: TestContext, answers: string[], maxTurns = 15) {

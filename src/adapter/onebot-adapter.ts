@@ -11,6 +11,7 @@ import type { AdapterConnectionStatus, BackfillOptions, BackfillResult, Platform
 import { ConnectionTracker } from "./connection-tracker.js";
 import { isNewerThanWatermark, summarizeBackfillNotes } from "./backfill.js";
 import type { MediaDownloader } from "../core/media-downloader.js";
+import type { StickerSendPolicy } from "../core/sticker-send-policy.js";
 import { ensureSupportedFormat } from "../core/vision-processor.js";
 import { composeChatId, ensureCompositeId, getRawId, parseChatId } from "../core/chat-id.js";
 import { assertNoAccidentalTextMention, outgoingOneBotMentions, validateOneBotMentionTarget } from "../core/onebot-mentions.js";
@@ -28,6 +29,29 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 const log = createLogger("onebot-adapter");
+
+/** 合并转发内容无法展开时的占位符，保证消息不会变成空串 */
+const FORWARD_PLACEHOLDER = "[合并转发]";
+/** 转发展开的嵌套深度上限：顶层转发为 0，节点内再嵌套最多展开 2 层，更深直接给占位符 */
+const FORWARD_MAX_DEPTH = 2;
+/** 单次合并转发最多展开的节点数 */
+const FORWARD_MAX_NODES = 20;
+/** 单次合并转发展开后的总字符上限，避免长转发撑爆上下文 */
+const FORWARD_MAX_CHARS = 4000;
+/** 单个转发节点展开后的字符上限 */
+const FORWARD_NODE_MAX_CHARS = 1000;
+/** get_forward_msg 的等待上限：入站消息不应被展开拖太久，超时直接降级占位符 */
+const FORWARD_FETCH_TIMEOUT_MS = 5000;
+
+/** 需要靠 mediaInfo 下载/识别的段类型；顶层消息里不给它们逐段占位符，保持原有行为 */
+const ONEBOT_MEDIA_SEGMENT_TYPES = new Set(["image", "record", "video", "file"]);
+
+type ExtractTextOptions = {
+    /** forward 段 id → 展开文本；未命中时退化为 [合并转发] */
+    forwardTexts?: Map<string, string>;
+    /** 节点等复合内容里逐段输出媒体占位符（顶层消息仍走 mediaInfo 兜底） */
+    mediaPlaceholders?: boolean;
+};
 
 /**
  * 归一化 QQ 图片的 uniqueFileId。
@@ -198,11 +222,14 @@ export class OneBotAdapter implements PlatformAdapter {
     * OneBot get_stranger_info / get_friend_list 返回 nickname 字段
     */
     private readonly userNickCache = new Map<string, string>();
+    /** 合并转发展开结果缓存：`${depth}:${id}` → 展开文本（转发内容不可变，可安全复用） */
+    private readonly forwardSummaryCache = new Map<string, string>();
 
     constructor(
         private config: OneBotConfig,
         private nc: NotificationCenter,
         private mediaDownloader?: MediaDownloader,
+        private stickerPolicy?: StickerSendPolicy,
     ) {}
 
     async start(): Promise<void> {
@@ -740,6 +767,16 @@ export class OneBotAdapter implements PlatformAdapter {
                 await this.applyHumanizedDelay(chatId, caption.length);
                 return this.sendSticker(chatId, sticker, opts);
             }
+            case "onebot.searchStickers":
+            case "qq.searchStickers": {
+                if (!this.stickerPolicy) throw new Error("onebot.searchStickers: stickerPolicy not injected into OneBotAdapter");
+                const query = (args[0] ?? {}) as Record<string, unknown>;
+                return this.stickerPolicy.searchStickers({
+                    emoji: typeof query.emoji === "string" || Array.isArray(query.emoji) ? (query.emoji as string | string[]) : undefined,
+                    keywords: typeof query.keywords === "string" || Array.isArray(query.keywords) ? (query.keywords as string | string[]) : undefined,
+                    limit: typeof query.limit === "number" && Number.isFinite(query.limit) ? query.limit : undefined,
+                });
+            }
             case "onebot.sendFace":
             case "qq.sendFace": {
                 const chatId = ensureCompositeId("onebot", String(args[0] ?? ""));
@@ -800,10 +837,17 @@ export class OneBotAdapter implements PlatformAdapter {
         const message = data.message ?? data.raw_message ?? "";
         const messageSegments = this.normalizeMessageSegments(message);
         const groupId = data.group_id != null ? String(data.group_id) : undefined;
-        const mentions = await this.extractMentions(messageSegments, groupId);
+        const [mentions, forwardTexts] = await Promise.all([
+            this.extractMentions(messageSegments, groupId),
+            this.resolveForwardTexts(messageSegments, 0),
+        ]);
         const mentionLabels = new Map(mentions.map(mention => [mention.rawUserId, mention.displayName ?? mention.rawUserId]));
         const mediaInfo = this.extractMediaInfo(messageSegments);
-        const text = this.extractText(messageSegments, mentionLabels) || (mediaInfo ? this.mediaPlaceholder(mediaInfo.type) : "");
+        const textOptions = { forwardTexts };
+        const text = this.extractText(messageSegments, mentionLabels, textOptions)
+            || (mediaInfo ? this.mediaPlaceholder(mediaInfo.type) : "")
+            // 段存在但既没文本也没可下载媒体（例如缺 url 的图片）时，逐段给占位符兜底
+            || this.extractText(messageSegments, mentionLabels, { ...textOptions, mediaPlaceholders: true });
         const replyToMessageId = this.extractReplyTo(messageSegments);
         return {
             ...data,
@@ -1062,6 +1106,22 @@ export class OneBotAdapter implements PlatformAdapter {
     }
 
     private async sendSticker(chatId: string, sticker: unknown, opts: Record<string, unknown>): Promise<unknown> {
+        // 贴纸发送策略：引用贴纸库（uniqueFileId 或媒体缓存命中）时按 allowlist 校验；
+        // 库外文件/URL 在 allow_listed / disallow_all 下同样拦截。
+        if (this.stickerPolicy) {
+            let libraryId: string | undefined;
+            if (sticker && typeof sticker === "object" && !Array.isArray(sticker)) {
+                const rec = sticker as Record<string, unknown>;
+                if (typeof rec.uniqueFileId === "string" && rec.uniqueFileId) libraryId = rec.uniqueFileId;
+            } else if (typeof sticker === "string" && this.mediaDownloader?.getExistingPath(sticker.trim())) {
+                libraryId = sticker.trim();
+            }
+            this.stickerPolicy.assertSendAllowed(libraryId, {
+                method: "onebot.sendSticker",
+                searchApi: "onebot.searchStickers",
+            });
+        }
+
         let file: unknown = sticker;
 
         if (typeof sticker === "string") {
@@ -1622,11 +1682,16 @@ export class OneBotAdapter implements PlatformAdapter {
 
 
     /**
-     * 处理 OneBot notice 事件：群名变更、群成员昵称变更等。
-     * 这些事件用于实时更新缓存，确保 chatTitle 始终反映最新状态。
+     * 处理 OneBot notice 事件：群名变更、群成员昵称变更、戳一戳等。
+     * 群名/昵称事件用于实时更新缓存；戳一戳合成 nc.message 让 agent 感知。
      */
     private handleNoticeEvent(event: OneBotIncomingEvent): void {
         const noticeType = (event as Record<string, unknown>).notice_type;
+
+        if (noticeType === "notify" && event.sub_type === "poke") {
+            this.handlePokeNotice(event);
+            return;
+        }
 
         if (noticeType === "group_name_change") {
             // 群名变更事件（NapCat 扩展）
@@ -1650,6 +1715,95 @@ export class OneBotAdapter implements PlatformAdapter {
             }
             return;
         }
+    }
+
+    /**
+     * 处理戳一戳 notice（OneBot v11: notice_type=notify + sub_type=poke）。
+     *
+     * NapCat 群戳带 group_id/user_id（发起者）/target_id（被戳者），好友戳只有
+     * user_id/target_id。合成为 nc.message（模式同飞书 Reaction 事件）：
+     * - 戳 bot 本身或私聊戳 → mentionsAgent/_urgent，走直接唤醒路径；
+     * - 戳其他群友 → 仅作为环境上下文落盘/聚类，不唤醒。
+     * NapCat 会回显 bot 自己发起的 poke，这类不再作为入站事件上报，避免自我反馈。
+     */
+    private handlePokeNotice(event: OneBotIncomingEvent): void {
+        const rec = event as Record<string, unknown>;
+        const selfId = String(this.config.selfId);
+        if (rec.self_id != null && String(rec.self_id) !== selfId) return;
+
+        const pokerId = String(rec.user_id ?? "");
+        if (!pokerId || pokerId === selfId) return;
+        const targetId = rec.target_id != null ? String(rec.target_id) : "";
+        const groupId = rec.group_id != null ? String(rec.group_id) : "";
+
+        (async () => {
+            const isGroup = !!groupId;
+            const chatId = isGroup
+                ? composeChatId("onebot", `group:${groupId}`)
+                : composeChatId("onebot", `private:${pokerId}`);
+            const pokerName = await this.fetchMentionDisplayName(pokerId, isGroup ? groupId : undefined) ?? pokerId;
+            const pokedSelf = targetId === selfId;
+            const targetName = pokedSelf
+                ? "你"
+                : targetId
+                    ? await this.fetchMentionDisplayName(targetId, isGroup ? groupId : undefined) ?? targetId
+                    : "";
+            const text = targetName
+                ? `[👉 戳一戳] ${pokerName} 戳了${targetName === "你" ? "你" : ` ${targetName}`}`
+                : `[👉 戳一戳] ${pokerName} 发起戳一戳`;
+
+            const displayName = pokerName;
+            const chatTitle = isGroup
+                ? await this.fetchGroupName(groupId) ?? groupId
+                : await this.fetchUserNickname(pokerId) ?? displayName;
+            const timestamp = new Date((event.time ?? Math.floor(Date.now() / 1000)) * 1000).toISOString();
+            // 戳一戳没有 message_id；合成唯一 ID 避免 message_log (chat_id, message_id) 主键去重丢事件
+            const messageId = `poke_${event.time ?? Date.now()}_${pokerId}_${targetId || "0"}_${Math.random().toString(36).slice(2, 8)}`;
+            const isDirectMessage = !isGroup;
+            const mentionsAgent = pokedSelf;
+
+            const core = {
+                chatId,
+                userId: composeChatId("onebot", pokerId),
+                displayName,
+                text,
+                timestamp,
+                messageId,
+                chatTitle,
+                chatType: isGroup ? "group" : "private",
+                isDirectMessage,
+                mentionsAgent,
+                mentions: [],
+                messageSegments: [],
+            };
+            const source = {
+                scene: "onebot",
+                platform: "onebot",
+                chatId,
+                userId: core.userId,
+                chatType: core.chatType,
+                messageId,
+            };
+            const platformData = {
+                originalType: "notice.notify.poke",
+                pokerUserId: pokerId,
+                targetUserId: targetId || undefined,
+                groupId: groupId || undefined,
+                pokedSelf,
+            };
+
+            this.nc.push({
+                type: "nc.message",
+                scene: "onebot",
+                ...core,
+                source,
+                payload: { scene: "onebot", ...core, source, platformData },
+                _urgent: isDirectMessage || mentionsAgent,
+            } as never);
+            log.info("戳一戳事件已合成 nc.message", { chatId, pokerId, targetId: targetId || undefined, pokedSelf });
+        })().catch(err => {
+            log.warn("处理戳一戳事件失败", { error: String(err) });
+        });
     }
 
     /**
@@ -1710,21 +1864,29 @@ export class OneBotAdapter implements PlatformAdapter {
         const normalizedMessage = this.normalizeMessageSegments(event.message ?? event.raw_message ?? "");
         const displayName = event.sender?.card || event.sender?.nickname || userId;
         const messageId = String(event.message_id ?? "");
-        const mentions = await this.extractMentions(normalizedMessage, messageType === "group" ? String(event.group_id ?? "") : undefined);
+        const groupId = messageType === "group" ? String(event.group_id ?? "") : undefined;
+        // 合并转发只带 id，需要额外调 get_forward_msg 取内容；与 @ 昵称解析并行，避免串行叠加延迟
+        const [mentions, forwardTexts] = await Promise.all([
+            this.extractMentions(normalizedMessage, groupId),
+            this.resolveForwardTexts(normalizedMessage, 0),
+        ]);
         const mentionsAgent = mentions.some(mention => mention.isSelf || mention.isAll);
         const mediaInfo = this.extractMediaInfo(normalizedMessage);
         const mentionLabels = new Map(mentions.map(mention => [mention.rawUserId, mention.displayName ?? mention.rawUserId]));
-        const text = this.extractText(normalizedMessage, mentionLabels);
+        const textOptions = { forwardTexts };
+        const text = this.extractText(normalizedMessage, mentionLabels, textOptions);
+        const normalizedText = text
+            || (mediaInfo ? this.mediaPlaceholder(mediaInfo.type) : "")
+            // 段存在但既没文本也没可下载媒体（例如缺 url 的图片）时，逐段给占位符兜底
+            || this.extractText(normalizedMessage, mentionLabels, { ...textOptions, mediaPlaceholders: true });
         const replyToMessageId = this.extractReplyTo(normalizedMessage) ?? (event.reply?.message_id != null ? String(event.reply.message_id) : undefined);
-        const normalizedText = text || (mediaInfo ? this.mediaPlaceholder(mediaInfo.type) : "");
 
         // 异步获取群名或用户昵称作为 chatTitle
         let chatTitle: string | undefined;
         if (messageType === "group") {
-            const groupId = String(event.group_id ?? "");
-            chatTitle = await this.fetchGroupName(groupId);
+            chatTitle = await this.fetchGroupName(groupId ?? "");
             // 回退：缓存未命中时先用群号，后台获取成功后会在下条消息更新
-            if (!chatTitle) chatTitle = groupId;
+            if (!chatTitle) chatTitle = groupId ?? "";
         } else {
             // 私聊：用对方昵称作为 chatTitle
             const nickname = await this.fetchUserNickname(userId);
@@ -1873,7 +2035,11 @@ export class OneBotAdapter implements PlatformAdapter {
         return this.fetchUserNickname(userId);
     }
 
-    private extractText(message: OneBotMessageSegment[], mentionLabels?: Map<string, string>): string {
+    private extractText(
+        message: OneBotMessageSegment[],
+        mentionLabels?: Map<string, string>,
+        options?: ExtractTextOptions,
+    ): string {
         return message.map(seg => {
             if (seg.type === "text") return String(seg.data?.text ?? "");
             if (seg.type === "at") {
@@ -1893,8 +2059,170 @@ export class OneBotAdapter implements PlatformAdapter {
                 const summary = typeof seg.data?.summary === "string" ? seg.data.summary : "";
                 return summary ? `[🎭 商城表情:${summary}]` : "[🎭 商城表情]";
             }
-            return "";
+            if (seg.type === "forward") {
+                // 展开发送时已按 id 取回内容；取不到（失败/超时/超深度）时给占位符，绝不返回空串
+                const id = this.forwardSegmentId(seg);
+                return (id && options?.forwardTexts?.get(id)) || FORWARD_PLACEHOLDER;
+            }
+            if (seg.type === "json") return "[🃏 卡片消息]";
+            if (seg.type === "markdown") return "[📝 Markdown 消息]";
+            if (seg.type === "xml") return "[🃏 卡片消息]";
+            // 回复引用通过 replyToMessageId 表达，正文里不重复占位
+            if (seg.type === "reply") return "";
+            if (ONEBOT_MEDIA_SEGMENT_TYPES.has(seg.type)) {
+                return options?.mediaPlaceholders ? this.segmentMediaPlaceholder(seg) : "";
+            }
+            // 其它未识别段至少留下类型标记，避免整条消息被当成空消息丢弃
+            return `[${seg.type}]`;
         }).join("").trim();
+    }
+
+    private forwardSegmentId(seg: OneBotMessageSegment): string {
+        const raw = seg.data?.id ?? seg.data?.message_id;
+        return raw == null ? "" : String(raw).trim();
+    }
+
+    /**
+     * 按 id 展开 forward 段。
+     *
+     * OneBot 上报的合并转发只包含 `{type:"forward", data:{id}}`，节点内容需要再调
+     * get_forward_msg。这里按深度递归展开，失败、超时或超过深度上限时统一退化为
+     * [合并转发] 占位符，保证消息不会因为未识别段变成空串。
+     */
+    private async resolveForwardTexts(segments: OneBotMessageSegment[], depth: number): Promise<Map<string, string>> {
+        const texts = new Map<string, string>();
+        for (const seg of segments) {
+            if (seg.type !== "forward") continue;
+            const id = this.forwardSegmentId(seg);
+            if (!id || texts.has(id)) continue;
+            texts.set(id, await this.fetchForwardSummary(id, depth));
+        }
+        return texts;
+    }
+
+    private async fetchForwardSummary(id: string, depth: number): Promise<string> {
+        if (depth > FORWARD_MAX_DEPTH) return FORWARD_PLACEHOLDER;
+        const cacheKey = `${depth}:${id}`;
+        const cached = this.forwardSummaryCache.get(cacheKey);
+        if (cached) return cached;
+
+        let summary = FORWARD_PLACEHOLDER;
+        let fetched = false;
+        try {
+            const result = await this.withTimeout(
+                this.callAction("get_forward_msg", { id }),
+                FORWARD_FETCH_TIMEOUT_MS,
+                "get_forward_msg",
+            ) as Record<string, unknown>;
+            const data = (result?.data ?? result) as Record<string, unknown> | undefined;
+            const nodes = Array.isArray(data?.messages)
+                ? data.messages as unknown[]
+                : Array.isArray(data?.message)
+                    ? data.message as unknown[]
+                    : [];
+            fetched = true;
+
+            const lines: string[] = [];
+            for (const node of nodes.slice(0, FORWARD_MAX_NODES)) {
+                const line = await this.formatForwardNode(node, depth + 1);
+                if (line) lines.push(line);
+            }
+            if (nodes.length > FORWARD_MAX_NODES) {
+                lines.push(`…（还有 ${nodes.length - FORWARD_MAX_NODES} 条未展开）`);
+            }
+            if (lines.length > 0) summary = `${FORWARD_PLACEHOLDER}\n${lines.join("\n")}`;
+            log.debug("合并转发展开成功", { id, depth, nodes: nodes.length });
+        } catch (err) {
+            // 失败不缓存：下次消息/补抓重新规范化时还有机会取到内容
+            log.warn("合并转发展开失败，降级为占位符", { id, depth, error: String(err) });
+        }
+
+        summary = this.truncateText(summary, FORWARD_MAX_CHARS, "\n…（合并转发内容过长，已截断）");
+        if (fetched) this.cacheForwardSummary(cacheKey, summary);
+        return summary;
+    }
+
+    private async formatForwardNode(node: unknown, depth: number): Promise<string> {
+        if (!node || typeof node !== "object") return "";
+        const rec = node as Record<string, unknown>;
+        // data.messages[] 是扁平节点对象；data.message[] 是 { type:"node", data:{ nickname, content } }
+        const nodeData = rec.type === "node" && rec.data && typeof rec.data === "object"
+            ? rec.data as Record<string, unknown>
+            : rec;
+        const sender = nodeData.sender && typeof nodeData.sender === "object"
+            ? nodeData.sender as Record<string, unknown>
+            : undefined;
+        const nickname = this.firstNonEmptyString(
+            nodeData.nickname,
+            nodeData.card,
+            nodeData.name,
+            sender?.nickname,
+            sender?.card,
+            nodeData.user_id,
+            sender?.user_id,
+        ) || "未知成员";
+
+        const segments = this.normalizeMessageSegments(nodeData.message ?? nodeData.content ?? "");
+        if (segments.length === 0) return "";
+        const forwardTexts = await this.resolveForwardTexts(segments, depth);
+        // 节点内容里媒体段没有 mediaInfo 兜底，必须逐段给占位符
+        const text = this.extractText(segments, undefined, { forwardTexts, mediaPlaceholders: true });
+        if (!text) return "";
+        return `${nickname}: ${this.truncateText(text, FORWARD_NODE_MAX_CHARS, "…")}`;
+    }
+
+    private firstNonEmptyString(...values: unknown[]): string {
+        for (const value of values) {
+            if (value == null) continue;
+            const text = String(value).trim();
+            if (text) return text;
+        }
+        return "";
+    }
+
+    private truncateText(text: string, maxChars: number, suffix: string): string {
+        const chars = Array.from(text);
+        if (chars.length <= maxChars) return text;
+        return chars.slice(0, maxChars).join("") + suffix;
+    }
+
+    private cacheForwardSummary(key: string, summary: string): void {
+        if (this.forwardSummaryCache.size >= 64) {
+            const oldest = this.forwardSummaryCache.keys().next().value;
+            if (oldest !== undefined) this.forwardSummaryCache.delete(oldest);
+        }
+        this.forwardSummaryCache.set(key, summary);
+    }
+
+    private segmentMediaPlaceholder(seg: OneBotMessageSegment): string {
+        switch (seg.type) {
+            case "image": {
+                const subType = Number(seg.data?.sub_type ?? 0);
+                return subType === 1 ? "[🎭 表情包]" : "[📷 图片]";
+            }
+            case "video":
+                return this.mediaPlaceholder("video");
+            case "record":
+                return this.mediaPlaceholder("audio");
+            case "file":
+                return this.mediaPlaceholder("document");
+            default:
+                return "";
+        }
+    }
+
+    private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            return await Promise.race([
+                promise,
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`${label} timeout after ${timeoutMs}ms`)), timeoutMs);
+                }),
+            ]);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
     }
 
     private extractReplyTo(message: OneBotMessageSegment[]): string | undefined {
@@ -1991,7 +2319,7 @@ export class OneBotAdapter implements PlatformAdapter {
         return validAttachments.length > 1 ? { ...first, attachments: validAttachments } : first;
     }
 
-    private mediaPlaceholder(type: OneBotMediaInfo["type"]): string {
+    private mediaPlaceholder(type: string): string {
         switch (type) {
             case "photo":
                 return "[📷 图片]";
@@ -2003,6 +2331,13 @@ export class OneBotAdapter implements PlatformAdapter {
                 return "[🎤 语音]";
             case "document":
                 return "[📎 文件]";
+            case "forward":
+                return FORWARD_PLACEHOLDER;
+            case "json":
+            case "xml":
+                return "[🃏 卡片消息]";
+            case "markdown":
+                return "[📝 Markdown 消息]";
             default:
                 return "[📎 媒体]";
         }

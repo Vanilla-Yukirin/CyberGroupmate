@@ -40,8 +40,10 @@ import {
 import { join, resolve, relative } from "node:path";
 import { readMessageMentions } from "./core/message-provenance.js";
 import { createLogger } from "./core/logger.js";
+import { writeCrashReport } from "./core/crash-report.js";
 import { setGlobalTimezone, getGlobalTimezone } from "./core/timezone.js";
 import { TelegramAdapter } from "./adapter/telegram-adapter.js";
+import { StickerSendPolicy } from "./core/sticker-send-policy.js";
 import { DiscordAdapter } from "./adapter/discord-adapter.js";
 import { OneBotAdapter } from "./adapter/onebot-adapter.js";
 import { FeishuAdapter } from "./adapter/feishu-adapter.js";
@@ -455,6 +457,8 @@ async function main(): Promise<void> {
 
     // ─── Adapter 初始化（条件性创建） ───
     const adapters: PlatformAdapter[] = [];
+    // 贴纸发送策略：adapter 层强制执行 vision.sticker_sending_mode（模式经 loadConfig 热读取，Dashboard 保存即时生效）
+    const stickerSendPolicy = new StickerSendPolicy(memory);
 
     if (appConfig.telegram) {
         const telegramAdapter = new TelegramAdapter(
@@ -464,6 +468,7 @@ async function main(): Promise<void> {
             (message) => console.log(`🤖 ${message}`),
             undefined, // use default client factory
             sharedMediaDownloader,
+            stickerSendPolicy,
         );
         adapters.push(telegramAdapter);
     }
@@ -474,13 +479,14 @@ async function main(): Promise<void> {
     }
 
     if (appConfig.onebot) {
-        const onebotAdapter = new OneBotAdapter(appConfig.onebot, nc, sharedMediaDownloader);
+        const onebotAdapter = new OneBotAdapter(appConfig.onebot, nc, sharedMediaDownloader, stickerSendPolicy);
         adapters.push(onebotAdapter);
     }
 
     if (appConfig.feishu) {
         adapters.push(new FeishuAdapter(appConfig.feishu, nc, resolve(DATA_DIR), {
             hasMessage: (chatId, messageId) => memory.getMessageById(chatId, messageId) !== null,
+            getThreadRoot: (chatId, threadId) => memory.getThreadRoot(chatId, threadId),
         }));
     }
 
@@ -611,6 +617,8 @@ async function main(): Promise<void> {
             text: String(message.text ?? ""),
             timestamp: String(message.timestamp ?? ""),
             replyToMessageId: message.replyToMessageId ? String(message.replyToMessageId) : undefined,
+            threadId: message.threadId,
+            rootId: message.rootId,
             mediaType: message.mediaType ?? undefined,
             mediaInfo: message.mediaInfo ?? undefined,
         })),
@@ -691,6 +699,8 @@ async function main(): Promise<void> {
                     text,
                     mentions: readMessageMentions(event.mentions),
                     replyToMessageId: event.replyToMessageId ? String(event.replyToMessageId) : undefined,
+                    threadId: event.threadId ? String(event.threadId) : undefined,
+                    rootId: event.rootId ? String(event.rootId) : undefined,
                     timestamp,
                     mediaType: mediaFields.mediaType,
                     mediaInfo: mediaFields.mediaInfo,
@@ -724,6 +734,8 @@ async function main(): Promise<void> {
                     text,
                     timestamp: Date.now(),
                     replyToMessageId: event.replyToMessageId ? String(event.replyToMessageId) : undefined,
+                    threadId: event.threadId ? String(event.threadId) : undefined,
+                    rootId: event.rootId ? String(event.rootId) : undefined,
                     mediaType: mediaFields.mediaType,
                     mediaInfo: mediaFields.mediaInfo,
                 };
@@ -774,6 +786,8 @@ async function main(): Promise<void> {
                 text: String(event.text ?? event.message ?? ""),
                 mentions: readMessageMentions(event.mentions),
                 replyToMessageId: event.replyToMessageId ? String(event.replyToMessageId) : undefined,
+                threadId: event.threadId ? String(event.threadId) : undefined,
+                rootId: event.rootId ? String(event.rootId) : undefined,
                 // 必须用消息原始时间：backfill 补抓的历史消息若打上"现在"，
                 // message_log 的时序（以及基于它的 LLM 上下文）会整体错乱。
                 timestamp: resolveEventTimestamp(event),
@@ -937,6 +951,8 @@ async function main(): Promise<void> {
                 isDirectAttention,
                 directReason: directReason || undefined,
                 replyToMessageId: event.replyToMessageId != null ? String(event.replyToMessageId) : undefined,
+                threadId: event.threadId ? String(event.threadId) : undefined,
+                rootId: event.rootId ? String(event.rootId) : undefined,
                 mediaType: (event as any).mediaInfo?.type ?? undefined,
                 mediaInfo: (event as any).mediaInfo ? JSON.stringify((event as any).mediaInfo) : undefined,
             });
@@ -1295,6 +1311,7 @@ async function main(): Promise<void> {
                 imageCatalog,
                 adapters,
                 get backfillCoordinator() { return backfillCoordinator ?? undefined; },
+                postTaskWindows: postTaskWindows ?? undefined,
                 metaSandbox,
                 onConfigSaved: async (config) => {
                     tokenStats.setProfiles(config.llmProfiles ?? {});
@@ -1806,6 +1823,17 @@ process.once("SIGINT", () => {
 
 process.once("SIGTERM", () => {
     void requestGracefulShutdown("SIGTERM");
+});
+
+// ─── Crash forensics ───
+// 只做取证落盘，不改变默认致命语义：写完报告即退出，交给 systemd Restart=always 拉起。
+process.on("uncaughtException", (error) => {
+    writeCrashReport("uncaughtException", error);
+    process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+    writeCrashReport("unhandledRejection", reason);
+    process.exit(1);
 });
 
 main().catch((err) => {

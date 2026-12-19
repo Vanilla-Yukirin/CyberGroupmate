@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { userGate } from "../src/adapter/user-gate.js";
 import { clearConfigCache, loadConfig } from "../src/core/config.js";
 import type { GroupModelVisibilityFields } from "../src/core/visibility-policy.js";
@@ -12,7 +15,7 @@ const reference = (chatId: string, overrides: Record<string, unknown> = {}) => e
 });
 const encode = (value: unknown) => `feishu-media:${Buffer.from(JSON.stringify(value)).toString("base64url")}`;
 
-function makeHandler(boundChatId = BOUND, models: Record<string, GroupModelVisibilityFields> = {}) {
+function makeHandler(boundChatId = BOUND, models: Record<string, GroupModelVisibilityFields> = {}, replyParent?: Record<string, unknown>) {
     const config = loadConfig(new URL("./feishu-host-policy.missing.yaml", import.meta.url).pathname, true);
     const calls: Array<{ method: string; args: unknown[] }> = [];
     const lookups: string[] = [];
@@ -20,11 +23,12 @@ function makeHandler(boundChatId = BOUND, models: Record<string, GroupModelVisib
         platform,
         canHandle: (method: string) => method.startsWith(`${platform}.`),
         getWriteMethods: () => platform === "feishu" ? [
-            "feishu.sendText", "feishu.sendMedia", "feishu.sendSticker", "feishu.sendTemplateCard", "feishu.sendCard",
+            "feishu.createTopic", "feishu.sendText", "feishu.sendMessage", "feishu.sendMedia", "feishu.sendSticker", "feishu.sendTemplateCard", "feishu.sendCard",
             "feishu.updateTemplateCard", "feishu.updateCard", "feishu.patchCard", "feishu.streamCardText",
         ] : [`${platform}.sendText`, `${platform}.sendMedia`],
         handleCall: async (method: string, args: unknown[]) => {
             calls.push({ method, args });
+            if (method === "feishu.getMessage" && replyParent !== undefined) return replyParent;
             return { ok: true };
         },
     }));
@@ -56,6 +60,7 @@ function reads(chatId: string): Array<[string, unknown[]]> {
         ["feishu.getHistory", [chatId, { pageSize: 10 }]],
         ["feishu.getChat", [chatId]],
         ["feishu.callApi", [chatId, "pin.list", { params: { chat_id: String(chatId).replace(/^feishu:/, "") } }]],
+        ["feishu.callApi", [chatId, "chatAnnouncementBlock.list", { path: { chat_id: String(chatId).replace(/^feishu:/, "") } }]],
         ["feishu.downloadMedia", [reference(chatId), chatId]],
         ["feishu.downloadMedia", [reference(chatId)]],
     ];
@@ -64,6 +69,52 @@ function reads(chatId: string): Array<[string, unknown[]]> {
 afterEach(() => clearConfigCache());
 
 describe("Feishu host read policy boundaries", () => {
+    it("authorizes reply routing as a send without exposing cross-chat message content", async () => {
+        for (const sendMethod of ["sendText", "sendMessage", "sendMedia", "sendSticker", "sendTemplateCard", "sendCard"]) {
+            const { handler, calls } = makeHandler(BOUND, {
+                [BOUND]: { isDirectMessage: false }, [OTHER]: { isDirectMessage: false },
+            }, { threadId: "omt_thread", text: "parent content must not be returned" });
+            assert.equal(await handler("feishu.resolveReplyRoute", [OTHER, "om_message", `feishu.${sendMethod}`]), true);
+            assert.deepEqual(calls, [{ method: "feishu.getMessage", args: [OTHER, "om_message"] }]);
+            await assert.rejects(handler("feishu.getMessage", [OTHER, "om_message"]), /only allows reads from the bound chat/);
+            assert.equal(calls.length, 1);
+        }
+    });
+
+    it("keeps private-source write isolation for reply routing", async () => {
+        const { handler, calls } = makeHandler(BOUND, { [BOUND]: { isDirectMessage: true } });
+        await assert.rejects(handler("feishu.resolveReplyRoute", [OTHER, "om_message", "feishu.sendText"]), /私密.*禁止向其它 chat/);
+        assert.deepEqual(calls, []);
+    });
+
+    it("rejects unsupported reply-route authorization methods", async () => {
+        for (const sendMethod of [undefined, "feishu.getMessage", "feishu.updateCard", "telegram.sendText"]) {
+            const { handler, calls } = makeHandler();
+            await assert.rejects(handler("feishu.resolveReplyRoute", [OTHER, "om_message", sendMethod]), /reply route.*send method/);
+            assert.deepEqual(calls, []);
+        }
+    });
+
+    it("keeps bound-chat and background write restrictions for reply routing", async () => {
+        const cwd = process.cwd();
+        const directory = mkdtempSync(join(tmpdir(), "feishu-route-policy-"));
+        try {
+            process.chdir(directory);
+            writeFileSync("config.yaml", "subagent:\n  restrict_adapter_writes_to_bound_chat: true\n");
+            const bound = makeHandler(BOUND, {}, { threadId: "omt_thread" });
+            await assert.rejects(bound.handler("feishu.resolveReplyRoute", [OTHER, "om_message", "feishu.sendText"]), /不允许向 chat/);
+            assert.deepEqual(bound.calls, []);
+            assert.equal(await bound.handler("feishu.resolveReplyRoute", [BOUND, "om_message", "feishu.sendText"]), true);
+            const background = makeHandler("__background__");
+            await assert.rejects(background.handler("feishu.resolveReplyRoute", [BOUND, "om_message", "feishu.sendText"]), /Background sandbox/);
+            assert.deepEqual(background.calls, []);
+        } finally {
+            process.chdir(cwd);
+            clearConfigCache();
+            rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
     it("rejects global chat discovery before the adapter for every privacy setting", async () => {
         for (const enforce of ["block", "warn", "off"] as const) {
             for (const action of ["chat.list", "chat.search"]) {
@@ -131,6 +182,39 @@ describe("Feishu host read policy boundaries", () => {
         }
     });
 
+    it("confines message search to the bound chat", async () => {
+        // 未指定 chat_ids 时补上绑定会话，避免按应用可见范围全局搜索。
+        {
+            const { handler, calls } = makeHandler();
+            await handler("feishu.searchMessages", ["关键词", undefined]);
+            assert.deepEqual(calls, [{ method: "feishu.searchMessages", args: ["关键词", { filter: { chat_ids: [BOUND] } }] }]);
+        }
+        // 空数组或字符串形式都不能让飞书跳过会话过滤。
+        for (const chatIds of [[], BOUND, [BOUND]]) {
+            const { handler, calls } = makeHandler();
+            await handler("feishu.searchMessages", ["关键词", { filter: { chat_ids: chatIds } }]);
+            assert.deepEqual(calls[0].args[1], { filter: { chat_ids: [BOUND] } });
+        }
+        // 指向其它会话一律拒绝，私密或共享都一样。
+        for (const enforce of ["block", "warn", "off"] as const) {
+            for (const chatIds of [[OTHER], OTHER, [BOUND, OTHER], [OTHER, BOUND]]) {
+                const { handler, calls, config } = makeHandler();
+                config.privacy.enforce = enforce;
+                await assert.rejects(
+                    handler("feishu.searchMessages", ["关键词", { filter: { chat_ids: chatIds } }]),
+                    /only allows reads from the bound chat/,
+                );
+                assert.deepEqual(calls, []);
+            }
+        }
+        // 绑定到非 Feishu 会话时不能发起 Feishu 搜索。
+        for (const bound of ["__background__", "telegram:oc_bound"]) {
+            const { handler, calls } = makeHandler(bound);
+            await assert.rejects(handler("feishu.searchMessages", ["关键词", {}]), /valid chatId/);
+            assert.deepEqual(calls, []);
+        }
+    });
+
     it("checks the encoded media chat even when an explicit bound chat is provided", async () => {
         for (const [encodedChat, explicitChat] of [[OTHER, BOUND], [BOUND, OTHER]]) {
             const { handler, calls } = makeHandler();
@@ -187,6 +271,7 @@ describe("Feishu host read policy boundaries", () => {
 
     it("treats template and CardKit operations as writes", async () => {
         for (const [method, args] of [
+            ["feishu.createTopic", [OTHER, "New topic", {}]],
             ["feishu.sendTemplateCard", [OTHER, "template", {}, {}]],
             ["feishu.sendCard", [OTHER, { schema: "2.0" }, {}]],
             ["feishu.updateTemplateCard", [OTHER, "om_card", "template", {}]],

@@ -1,5 +1,6 @@
 import { getGroupModelKey, getPlatform } from "../../core/chat-id.js";
 import { formatMessageBody } from "../../core/message-enricher.js";
+import { requireNonEmptyString } from "./params.js";
 import type {
     GroupModel,
     IMemoryStoreV2,
@@ -83,6 +84,8 @@ export interface ConversationsInboxOptions {
 }
 
 export interface ConversationInboxMessage {
+    threadId?: string;
+    rootId?: string;
     mentions?: MessageSearchResult["mentions"];
     replyToMessageId?: string;
     messageId: string;
@@ -129,7 +132,7 @@ type ConversationsReader = Pick<IMemoryStoreV2,
     "getPersonIdentity" |
     "listGroupModels" |
     "getStickerDescription"
->;
+> & Partial<Pick<IMemoryStoreV2, "queryMessagesAsync">>;
 
 type ExecutorReader = {
     getQueueSize?: () => number;
@@ -184,10 +187,15 @@ export function createConversationsApi(memory: ConversationsReader, subagentMana
             };
         },
         messages: async (chatId: string, options: ConversationsMessagesOptions = {}): Promise<ConversationsMessagesResult> => {
+            requireNonEmptyString(
+                chatId,
+                "chatId",
+                "形如 telegram:-1001234567890 / telegram:92604174，可先用 conversations.inbox() 查",
+            );
             const limit = clampLimit(options.limit, 50, 99);
             const before = timestampInputToIso(decodeMessageCursor(options.cursor) ?? options.before) ?? undefined;
             const after = timestampInputToIso(options.after) ?? undefined;
-            const rows = enrichMessages(memory, queryMessagesWith(memory, {
+            const rows = enrichMessages(memory, await queryMessagesWith(memory, {
                 chatIds: [chatId],
                 after,
                 before,
@@ -213,7 +221,7 @@ export function createConversationsApi(memory: ConversationsReader, subagentMana
             const userIds = resolvedUsers.map((user) => user.userId);
             const fallbackName = filters.user && userIds.length === 0 ? filters.user.trim() : undefined;
 
-            const messages = enrichMessages(memory, queryMessages(memory, {
+            const messages = enrichMessages(memory, await queryMessages(memory, {
                 filters: normalizedFilters,
                 limit,
                 chatIds,
@@ -318,6 +326,8 @@ function recentMessageToInboxMessage(memory: ConversationsReader, message: Recen
         content: formatConversationMessageContent(memory, message),
         mentions: message.mentions,
         replyToMessageId: message.replyToMessageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
         timestamp: message.timestamp,
     };
 }
@@ -478,7 +488,7 @@ function identityFromUserId(userId: string): PersonIdentity {
     };
 }
 
-function queryMessages(
+async function queryMessages(
     memory: ConversationsReader,
     input: {
         filters: NormalizedConversationFilters;
@@ -488,11 +498,11 @@ function queryMessages(
         userIds: string[];
         fallbackName?: string;
     },
-): MessageSearchResult[] {
+): Promise<MessageSearchResult[]> {
     const { filters, limit, chatIds, keyword, userIds, fallbackName } = input;
 
     if (userIds.length > 0) {
-        const rows = queryMessagesByKeyword(memory, {
+        const rows = await queryMessagesByKeyword(memory, {
             chatIds,
             userIds,
             keyword,
@@ -505,11 +515,12 @@ function queryMessages(
         }
     }
 
-    const displayNameNeedle = fallbackName ?? keyword;
-    if (displayNameNeedle) {
-        const nameRows = queryMessagesWith(memory, {
+    // 仅在显式指定了 user 但 person_identities 未命中时，才按 displayNameLike 兜底；
+    // 绝不把普通正文 keyword 当成 displayNameLike 去全表扫 message_log。
+    if (fallbackName) {
+        const nameRows = await queryMessagesWith(memory, {
             chatIds,
-            displayNameLike: displayNameNeedle,
+            displayNameLike: fallbackName,
             after: filters.after,
             before: filters.before,
             limit,
@@ -545,6 +556,8 @@ function queryMessages(
                 content: row.text,
                 mentions: row.mentions,
                 replyToMessageId: row.replyToMessageId,
+                threadId: row.threadId,
+                rootId: row.rootId,
                 timestamp: row.timestamp,
                 mediaType: row.mediaType,
                 mediaInfo: row.mediaInfo,
@@ -555,7 +568,7 @@ function queryMessages(
     return sortMessages(merged).slice(0, limit);
 }
 
-function queryMessagesWith(
+async function queryMessagesWith(
     memory: ConversationsReader,
     input: {
         chatIds: string[];
@@ -566,11 +579,14 @@ function queryMessagesWith(
         before?: string;
         limit: number;
     },
-): MessageSearchResult[] {
-    return sortMessages(memory.queryMessages(input)).slice(0, input.limit);
+): Promise<MessageSearchResult[]> {
+    const rows = memory.queryMessagesAsync
+        ? await memory.queryMessagesAsync(input)
+        : memory.queryMessages(input);
+    return sortMessages(rows).slice(0, input.limit);
 }
 
-function queryMessagesByKeyword(
+async function queryMessagesByKeyword(
     memory: ConversationsReader,
     input: {
         chatIds: string[];
@@ -580,7 +596,7 @@ function queryMessagesByKeyword(
         before?: string;
         limit: number;
     },
-): MessageSearchResult[] {
+): Promise<MessageSearchResult[]> {
     const terms = splitSearchTerms(input.keyword);
     if (terms.length === 0) {
         return queryMessagesWith(memory, {
@@ -594,7 +610,7 @@ function queryMessagesByKeyword(
 
     const merged = new Map<string, MessageSearchResult>();
     for (const term of terms) {
-        const rows = queryMessagesWith(memory, {
+        const rows = await queryMessagesWith(memory, {
             chatIds: input.chatIds,
             userIds: input.userIds,
             textLike: term,
