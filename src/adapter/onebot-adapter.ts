@@ -377,7 +377,9 @@ export class OneBotAdapter implements PlatformAdapter {
         return new Promise<void>((resolve, reject) => {
             const isReconnect = this.reconnectAttempts > 0;
             let settled = false;
-            this.connection.markConnecting(this.config.wsUrl);
+            const endpoint = new URL(this.config.wsUrl);
+            const displayUrl = `${endpoint.protocol}//${endpoint.host}${endpoint.pathname}`;
+            this.connection.markConnecting(displayUrl);
             const ws = new WebSocket(this.config.wsUrl);
             this.ws = ws;
 
@@ -390,12 +392,12 @@ export class OneBotAdapter implements PlatformAdapter {
             ws.once("open", () => {
                 this.started = true;
                 this.reconnectAttempts = 0;
-                this.connection.markConnected(`${this.config.wsUrl} (self ${this.config.selfId})`);
+                this.connection.markConnected(`${displayUrl} (self ${this.config.selfId})`);
                 this.startHeartbeat(ws);
                 if (isReconnect) {
-                    log.info("OneBotAdapter 重连成功", { wsUrl: this.config.wsUrl });
+                    log.info("OneBotAdapter 重连成功", { wsUrl: displayUrl });
                 } else {
-                    log.info("OneBotAdapter 已连接", { wsUrl: this.config.wsUrl, selfId: this.config.selfId });
+                    log.info("OneBotAdapter 已连接", { wsUrl: displayUrl, selfId: this.config.selfId });
                 }
                 settle(resolve);
             });
