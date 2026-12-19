@@ -189,7 +189,10 @@ export function handleLLMCall(data) {
   llmLogTotal.update(n => n + 1);
   llmLogs.update(logs => {
     logs.unshift({ ...data, response: null, retries: [] });
-    if (logs.length > MAX_LLM_LOGS) logs.pop();
+    if (logs.length > MAX_LLM_LOGS) {
+      logs.pop();
+      llmLogHasMore.set(true);
+    }
     return logs;
   });
 }
@@ -244,10 +247,11 @@ export async function loadMoreLLMLogs() {
   try {
     const currentLogs = get(llmLogs);
     const offset = currentLogs.length;
-    const result = await api(`/llm-logs?offset=${offset}&limit=30`);
+    const result = await api(`/llm-logs?summary=1&offset=${offset}&limit=30`);
     if (result && result.logs) {
       llmLogs.update(logs => {
-        logs.push(...result.logs);
+        const seen = new Set(logs.map(e => e.callId));
+        logs.push(...result.logs.filter(e => !seen.has(e.callId)));
         return logs;
       });
       llmLogTotal.set(result.total);

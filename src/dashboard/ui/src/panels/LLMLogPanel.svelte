@@ -1,5 +1,5 @@
 <script>
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import {
     llmLogs,
     llmStats,
@@ -123,9 +123,35 @@
     selectedLLMCallId.set(callId);
   }
 
-  $: selectedEntry = $selectedLLMCallId
-    ? $llmLogs.find((e) => e.callId === $selectedLLMCallId)
-    : null;
+  // List/WS rows contain metadata only. Keep at most one full request in the panel.
+  let selectedEntry = null;
+  let detailError = false;
+  let detailRequest;
+  $: selectedRow = $llmLogs.find((e) => e.callId === $selectedLLMCallId);
+  $: detailVersion = selectedRow
+    ? [selectedRow.callId, selectedRow.response?.timestamp, selectedRow.retries?.length].join("/")
+    : "";
+  $: loadDetail($selectedLLMCallId, detailVersion);
+
+  async function loadDetail(id, version) {
+    detailRequest?.abort();
+    detailError = false;
+    if (selectedEntry?.callId !== id || !version) selectedEntry = null;
+    if (!id || !version) return;
+    const request = new AbortController();
+    detailRequest = request;
+    try {
+      const entry = await api("/llm-logs/" + encodeURIComponent(id), { signal: request.signal });
+      if (request.signal.aborted) return;
+      if (entry?.callId !== id) throw new Error("log unavailable");
+      selectedEntry = entry;
+    } catch {
+      if (request.signal.aborted) return;
+      selectedEntry = null;
+      detailError = true;
+    }
+  }
+  onDestroy(() => detailRequest?.abort());
 
   // Auto-scroll to last message/response when selecting a new log entry
   let prevSelectedId = null;
@@ -269,10 +295,6 @@
     ephemeral: "badge-accent",
     omit: "badge-ghost",
   };
-
-  function hasContextManifest(entry) {
-    return !!(entry?.contextManifest?.sections?.length);
-  }
 
   function getManifestCacheBadge(cache) {
     return MANIFEST_CACHE_BADGES[cache] || "badge-ghost";
@@ -434,7 +456,7 @@
             expandedMsgs = {};
             expandedResp = {};
             expandedReasoning = {};
-          }}>清空</button
+          }}>清空视图</button
         >
       </div>
     </div>
@@ -478,12 +500,10 @@
           {@const callerBadge = CALLER_COLORS[entry.caller] || "badge-ghost"}
           {@const time = new Date(entry.timestamp).toLocaleTimeString()}
           {@const fullTime = new Date(entry.timestamp).toLocaleString()}
-          {@const msgCount = entry.messageSummaries?.length ?? 0}
+          {@const msgCount = entry.messageCount ?? 0}
           {@const usageDisplay = getUsageDisplay(r?.usage, entry.provider)}
           {@const reasoningDisplay = getReasoningDisplay(r)}
-          {@const hasImages = entry.messageSummaries?.some(
-            (m) => m.imageCount > 0,
-          )}
+          {@const hasImages = entry.hasImages}
           <button
             type="button"
             class="llm-log-row"
@@ -525,9 +545,9 @@
                 {#if reasoningDisplay.encrypted}<i class="fa-solid fa-lock fa-2xs"></i>{/if}
               </span>
             {/if}
-            {#if hasContextManifest(entry)}
-              <span class="llm-row-manifest" title="{entry.contextManifest.engineId} · {entry.contextManifest.sections.length} sections">
-                <i class="fa-solid fa-layer-group fa-xs"></i>{entry.contextManifest.sections.length}
+            {#if entry.sectionCount}
+              <span class="llm-row-manifest" title="{entry.engineId} · {entry.sectionCount} sections">
+                <i class="fa-solid fa-layer-group fa-xs"></i>{entry.sectionCount}
               </span>
             {/if}
             {#if entry.retries?.length > 0}
@@ -563,7 +583,11 @@
   <!-- Right: detail -->
   <div class="llm-log-right">
     <div class="llm-log-detail-pane" bind:this={detailPane}>
-      {#if !selectedEntry}
+      {#if detailError}
+        <button class="btn btn-sm btn-ghost" onclick={() => loadDetail($selectedLLMCallId, detailVersion)}>详情不可用，点击重试</button>
+      {:else if !selectedEntry && selectedRow}
+        <div class="text-sm opacity-50 p-4">正在读取详情…</div>
+      {:else if !selectedEntry}
         <div class="text-sm opacity-40 p-4">← 点击左侧条目查看详情</div>
       {:else}
         {@const r = selectedEntry.response}

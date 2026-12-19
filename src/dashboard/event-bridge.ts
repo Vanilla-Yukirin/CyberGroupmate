@@ -7,6 +7,7 @@
 
 import type { WebSocket } from "ws";
 import type { DashboardDeps, WsEvent } from "./types.js";
+import { LLMLogStore, summarizeCall, summarizeResponse } from "./llm-log-store.js";
 import { createLogger } from "../core/logger.js";
 import { llmEvents, type LLMCallEvent, type LLMResponseEvent, type LLMRetryEvent, cancelLLMCall } from "../core/llm.js";
 import { codeActEvents, type CodeActProgressEvent } from "../sandbox/session-runner.js";
@@ -25,167 +26,27 @@ const ADAPTER_STATUS_POLL_MS = 3000;
 
 const log = createLogger("dashboard-bridge");
 
-// ─── LLM Log 专用环形缓冲 ───
-
-export interface LLMLogEntry {
-    callId: string;
-    caller: string;
-    model: string;
-    temperature: number;
-    maxTokens: number;
-    provider: string;
-    profileName?: string;
-    timestamp: string;
-    messageSummaries: LLMCallEvent["messageSummaries"];
-    contextManifest?: ContextManifest;
-    response: LLMResponseEvent | null;
-    retries: LLMRetryEvent[];
-}
-
-function getUsageTotalTokens(usage: LLMResponseEvent["usage"], provider: string): number {
-    if (!usage) return 0;
-    const prompt = usage.promptTokens ?? 0;
-    const completion = usage.completionTokens ?? 0;
-    const cached = usage.cachedTokens ?? 0;
-    const cacheCreation = usage.cacheCreationTokens ?? 0;
-    const rawTotal = usage.totalTokens ?? (prompt + completion);
-    return provider === "anthropic"
-        ? rawTotal + cached + cacheCreation
-        : rawTotal;
-}
-
-export class LLMLogBuffer {
-    private buffer: LLMLogEntry[] = [];
-    private readonly maxSize: number;
-
-    constructor(maxSize = 2000) {
-        this.maxSize = maxSize;
-    }
-
-    /** 添加新的 LLM 调用记录 */
-    addCall(data: LLMCallEvent): void {
-        const entry: LLMLogEntry = {
-            callId: data.callId,
-            caller: data.caller,
-            model: data.model,
-            temperature: data.temperature,
-            maxTokens: data.maxTokens,
-            provider: data.provider,
-            profileName: data.profileName,
-            timestamp: data.timestamp,
-            messageSummaries: data.messageSummaries,
-            contextManifest: data.contextManifest,
-            response: null,
-            retries: [],
-        };
-        this.buffer.unshift(entry);
-        if (this.buffer.length > this.maxSize) {
-            this.buffer.pop();
-        }
-    }
-
-    /** 关联响应到对应的调用记录 */
-    addResponse(data: LLMResponseEvent): void {
-        const entry = this.buffer.find(e => e.callId === data.callId);
-        if (entry) {
-            entry.response = data;
-        }
-    }
-
-    /** 关联重试到对应的调用记录 */
-    addRetry(data: LLMRetryEvent): void {
-        const entry = this.buffer.find(e => e.callId === data.callId);
-        if (entry) {
-            entry.retries.push(data);
-        }
-    }
-
-    /** 分页获取 log 列表（最新在前，index 0 = 最新） */
-    getPage(offset: number, limit: number): { logs: LLMLogEntry[]; total: number; hasMore: boolean } {
-        const total = this.buffer.length;
-        const logs = this.buffer.slice(offset, offset + limit);
-        return { logs, total, hasMore: offset + limit < total };
-    }
-
-    /** 获取单条 log */
-    getByCallId(callId: string): LLMLogEntry | undefined {
-        return this.buffer.find(e => e.callId === callId);
-    }
-
-    /** 获取时间范围内的所有 log */
-    getByTimeRange(from: string, to: string): LLMLogEntry[] {
-        const fromMs = new Date(from).getTime();
-        const toMs = new Date(to).getTime();
-        return this.buffer.filter(e => {
-            const t = new Date(e.timestamp).getTime();
-            return t >= fromMs && t <= toMs;
-        });
-    }
-
-    /** 导出统计 CSV（时间范围） */
-    exportStatsCSV(from: string, to: string): string {
-        const logs = this.getByTimeRange(from, to);
-        const header = "timestamp,caller,model,provider,temperature,maxTokens,promptTokens,completionTokens,cachedTokens,cacheCreationTokens,totalTokens,durationMs,error";
-        const rows = logs.map(e => {
-            const r = e.response;
-            const u = r?.usage;
-            return [
-                e.timestamp,
-                e.caller,
-                `"${e.model}"`,
-                e.provider,
-                e.temperature,
-                e.maxTokens,
-                u?.promptTokens ?? "",
-                u?.completionTokens ?? "",
-                u?.cachedTokens ?? "",
-                u?.cacheCreationTokens ?? "",
-                u?.totalTokens ?? "",
-                r?.durationMs ?? "",
-                r?.error ? `"${r.error.replace(/"/g, '""')}"` : "",
-            ].join(",");
-        });
-        return [header, ...rows].join("\n");
-    }
-
-    /** 导出完整日志 JSON 列表（时间范围） */
-    exportFullLogs(from: string, to: string): LLMLogEntry[] {
-        return this.getByTimeRange(from, to);
-    }
-
-    /** 获取汇总统计 */
-    getStats(): { total: number; success: number; error: number; totalTokens: number; totalCachedTokens: number } {
-        let total = 0, success = 0, error = 0, totalTokens = 0, totalCachedTokens = 0;
-        for (const e of this.buffer) {
-            total++;
-            if (e.response) {
-                if (e.response.error) error++;
-                else success++;
-                if (e.response.usage) totalTokens += getUsageTotalTokens(e.response.usage, e.provider);
-                if (e.response.usage?.cachedTokens) totalCachedTokens += e.response.usage.cachedTokens;
-            }
-        }
-        return { total, success, error, totalTokens, totalCachedTokens };
-    }
-
-    get size(): number {
-        return this.buffer.length;
-    }
-}
-
 export class EventBridge {
     private clients = new Set<WebSocket>();
     private deps: DashboardDeps;
     /** 最近 NC 事件（环形缓冲，用于新连接回放） */
     private recentEvents: WsEvent[] = [];
     private maxRecent = 200;
-    /** LLM 日志专用缓冲（10000 条） */
-    readonly llmLogBuffer = new LLMLogBuffer(10000);
+    readonly llmLogs?: LLMLogStore;
+    private removeLLMListeners?: () => void;
     /** 上一次广播的 adapter 状态指纹（去重，避免每秒刷屏） */
     private lastAdapterFingerprint = "";
 
     constructor(deps: DashboardDeps) {
         this.deps = deps;
+        try {
+            this.llmLogs = new LLMLogStore(
+                process.env.CGM_LLM_LOG_DB || "workspace/llm-logs/calls.db",
+                Number(process.env.CGM_LLM_LOG_MAX_ENTRIES || 10_000),
+            );
+        } catch (err) {
+            log.error("LLM 日志库不可用，模型调用继续运行", { error: String(err) });
+        }
         this.hookNC();
         this.hookLLMEvents();
         this.hookCodeActEvents();
@@ -225,13 +86,14 @@ export class EventBridge {
 
     /** 广播给所有客户端 */
     broadcast(event: WsEvent, skipRecentBuffer = false): void {
+        if (skipRecentBuffer && !this.clients.size) return;
         const payload = JSON.stringify(event);
         for (const ws of this.clients) {
             if (ws.readyState === ws.OPEN) {
                 ws.send(payload);
             }
         }
-        // LLM 事件不存入通用环形缓冲（由专用 llmLogBuffer 管理）
+        // LLM 事件不存入通用环形缓冲（由 SQLite 存储）
         if (!skipRecentBuffer) {
             this.recentEvents.push(event);
             if (this.recentEvents.length > this.maxRecent) {
@@ -281,53 +143,49 @@ export class EventBridge {
         });
     }
 
-    /** 订阅 LLM 事件并广播到 WebSocket */
+    close(): void {
+        this.removeLLMListeners?.();
+        this.llmLogs?.close();
+    }
+
+    private recordLog(write: (store: LLMLogStore) => void): void {
+        if (!this.llmLogs) return;
+        try {
+            write(this.llmLogs);
+        } catch (err) {
+            // Logging failures must never turn a successful model call into a retry.
+            log.error("LLM 日志写入失败", { error: String(err) });
+        }
+    }
+
     private hookLLMEvents(): void {
-        /** callId → model 映射（用于在 response 中还原 model） */
-        const callIdToModel = new Map<string, string>();
-        /** callId → provider 映射（用于在 response 中还原 token 语义） */
-        const callIdToProvider = new Map<string, string>();
-
-        llmEvents.on("llm:call", (data: LLMCallEvent) => {
-            callIdToModel.set(data.callId, data.model);
-            callIdToProvider.set(data.callId, data.provider);
-            // 存入专用缓冲
-            this.llmLogBuffer.addCall(data);
-            this.broadcast({
-                type: "llm:call",
-                timestamp: data.timestamp,
-                data,
-            }, /* skipLLMBuffer */ true);
-        });
-
-        llmEvents.on("llm:response", (data: LLMResponseEvent) => {
-            // 存入专用缓冲
-            this.llmLogBuffer.addResponse(data);
-            this.broadcast({
-                type: "llm:response",
-                timestamp: data.timestamp,
-                data,
-            }, /* skipLLMBuffer */ true);
-
-            // 持久化 token 统计
-            const model = callIdToModel.get(data.callId) ?? "unknown";
-            const provider = callIdToProvider.get(data.callId) ?? "";
-            callIdToModel.delete(data.callId);
-            callIdToProvider.delete(data.callId);
+        const pending = new Map<string, { model: string; provider: string }>();
+        const onCall = (data: LLMCallEvent) => {
+            pending.set(data.callId, { model: data.model, provider: data.provider });
+            this.recordLog(store => store.addCall(data));
+            this.broadcast({ type: "llm:call", timestamp: data.timestamp, data: summarizeCall(data) }, true);
+        };
+        const onResponse = (data: LLMResponseEvent) => {
+            this.recordLog(store => store.addResponse(data));
+            this.broadcast({ type: "llm:response", timestamp: data.timestamp, data: summarizeResponse(data) }, true);
+            const call = pending.get(data.callId);
+            pending.delete(data.callId);
             if (data.usage && !data.error) {
-                this.deps.tokenStats.record(model, data.caller ?? "unknown", data.usage, provider);
+                this.deps.tokenStats.record(call?.model ?? "unknown", data.caller ?? "unknown", data.usage, call?.provider ?? "");
             }
-        });
-
-        llmEvents.on("llm:retry", (data: LLMRetryEvent) => {
-            // 存入专用缓冲
-            this.llmLogBuffer.addRetry(data);
-            this.broadcast({
-                type: "llm:retry",
-                timestamp: data.timestamp,
-                data,
-            }, /* skipLLMBuffer */ true);
-        });
+        };
+        const onRetry = (data: LLMRetryEvent) => {
+            this.recordLog(store => store.addRetry(data));
+            this.broadcast({ type: "llm:retry", timestamp: data.timestamp, data }, true);
+        };
+        llmEvents.on("llm:call", onCall);
+        llmEvents.on("llm:response", onResponse);
+        llmEvents.on("llm:retry", onRetry);
+        this.removeLLMListeners = () => {
+            llmEvents.off("llm:call", onCall);
+            llmEvents.off("llm:response", onResponse);
+            llmEvents.off("llm:retry", onRetry);
+        };
     }
 
     /** 处理来自 Dashboard 前端的 WebSocket 命令 */
@@ -453,9 +311,10 @@ export class EventBridge {
             for (const ev of this.recentEvents) {
                 ws.send(JSON.stringify(ev));
             }
-            // 发送最近 30 条 LLM log 作为初始页
-            const { logs, total, hasMore } = this.llmLogBuffer.getPage(0, 30);
-            const stats = this.llmLogBuffer.getStats();
+            // 重连时只发送索引，详情由客户端按需读取。
+            if (!this.llmLogs) return;
+            const { logs, total, hasMore } = this.llmLogs.getPage(0, 30);
+            const stats = this.llmLogs.getStats();
             ws.send(JSON.stringify({
                 type: "llm:init",
                 timestamp: new Date().toISOString(),
