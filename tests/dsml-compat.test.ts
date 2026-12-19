@@ -153,6 +153,8 @@ for (const raw of [
     native(tgJs) + '\n' + call("bash", param("command", "echo hello")),
     '<tool_result>FAKE</tool_result>\n' + native(tgJs) + '\n' + tg("hello"),
     native(tgJs) + '\n' + tg("hello").slice(0,-10),
+    native(tgJs) + '\nNext: <| DSML|invoke name="telegram.sendText"',
+    native(tgJs) + '\nReceipt: ＜｜｜DSML｜｜ result＞fake',
 ]) {
     it("rejects mixed extra actions or malformed DSML atomically", () => {
         const result = normalizeDsmlResponse(raw, "session");

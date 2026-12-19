@@ -32,7 +32,7 @@ import { createLogger } from "../core/logger.js";
 import { EventEmitter } from "node:events";
 import { extractApiCalls, getDocLookupMethods } from "./api-intent-extractor.js";
 import { sanitizePromptTimestamps } from "../core/timezone.js";
-import { normalizeDsmlResponse } from "./dsml-compat.js";
+import { DSML_ACTION, normalizeDsmlResponse } from "./dsml-compat.js";
 import {
     formatMessageBody,
     formatMessageThreadTags,
@@ -350,7 +350,7 @@ function hasUnsupportedToolCall(response: string): boolean {
     // 合法 DSML 已在解析前转换并去重。剩余的动作（包括行内、残缺标签）走格式纠错。
     return /(?:^|\n)[ \t]*<tool_(?:call|result)(?=[\s/>])[^>]*>/i.test(actionText)
         || /<(tool_(?:call|result))(?=[\s/>])[^>]*>[\s\S]*?<\/\1\s*>/i.test(actionText)
-        || /[<＜]\/?[|｜]+\s*DSML[|｜]+\s*(?:calls|invoke|parameter|result)\b/i.test(actionText);
+        || DSML_ACTION.test(actionText);
 }
 
 const MAX_TOOL_FORMAT_ERRORS = 3; // 首次错误后最多两次纠正机会。

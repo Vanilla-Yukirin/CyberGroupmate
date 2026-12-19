@@ -94,11 +94,16 @@ function setup(t: TestContext, answers: string[], maxTurns = 15) {
 }
 
 it("reports exhausted turns as failure without losing an already confirmed send", async t => {
-    const { executor, task } = setup(t, ['```javascript\nawait onebot.sendText("onebot:group:123", "test message");\n```'], 1);
+    // The extra summary-only turn must reject another send without losing the first receipt.
+    const send = '```javascript\nawait onebot.sendText("onebot:group:123", "test message");\n```';
+    const { executor, task, requests, executed } = setup(t, [send, send], 1);
     const callback = await executor.execute(task);
     assert.equal(callback.status, "ERROR");
     assert.equal(callback.endReason, "max_turns");
-    assert.equal(callback.turns, 1);
+    assert.equal(callback.turns, 2);
+    assert.equal(requests.length, 2);
+    assert.equal(executed.length, 1);
+    assert.equal(callback.sentMessages?.length, 1);
     assert.equal(callback.executedCodeBlocks, 1);
     assert.match(callback.error ?? "", /turn limit/);
     assert.equal(callback.sentMessages?.[0].messageId, "receipt-1");

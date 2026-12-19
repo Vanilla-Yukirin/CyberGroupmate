@@ -5,6 +5,7 @@
 import ts from "typescript";
 
 export type DsmlScope = "session" | "meta";
+export const DSML_ACTION = /[<＜]\/?[|｜]+\s*DSML[|｜]+\s*(?:calls|invoke|parameter|result)\b/i;
 export interface DsmlNormalization {
     response: string;
     method?: string;
@@ -128,7 +129,10 @@ export function normalizeDsmlResponse(response: string, scope: DsmlScope): DsmlN
     const action = actionText(response);
     const startsAction = /(?:^|\n)[ \t]*[<＜]\/?[|｜]+DSML[|｜]+\s+(?:calls|invoke|parameter|result)\b/i.test(action);
     const pairedAction = /[<＜][|｜]+DSML[|｜]+\s+(calls|invoke)\b[^>＞]*[>＞][\s\S]*?[<＜]\/[|｜]+DSML[|｜]+\s+\1\s*[>＞]/i.test(action);
-    if (!startsAction && !pairedAction) return { response };
+    // A malformed inline tag after a native fence would disappear when the runner
+    // trims to its first code block. Validate the whole pair before executing either.
+    const mixed = /(?:`{3,}|~{3,})/.test(response) && DSML_ACTION.test(action);
+    if (!startsAction && !pairedAction && !mixed) return { response };
     try {
         if (response.length > 65_536) fail("response too large");
         // Read protocol tags directly: replacing them with ordinary XML would
