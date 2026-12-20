@@ -182,7 +182,7 @@ describe("S3: Sandbox 多实例 + CodeActExecutor", () => {
             assert.equal(callbacks[0].taskId, task.taskId);
         });
 
-        it("#6a direct pending messages are injected into current observation", () => {
+        it("#6a direct pending messages are injected into current observation", async () => {
             const executor = new CodeActExecutor("chat1");
             const drained: Array<{ ids: string[]; source: string }> = [];
             executor.setPendingMessageDrainHandler((messages, source) => {
@@ -205,18 +205,19 @@ describe("S3: Sandbox 多实例 + CodeActExecutor", () => {
                 replyToMessageId: "sent-1",
             });
 
-            const observation = executor.drainPendingMessagesForObservation();
+            const observation = await executor.drainPendingMessagesForObservation();
+            assert.ok(observation);
 
-            assert.match(observation ?? "", /\[📩 新消息到达\]/);
-            assert.match(observation ?? "", /前面这句也要一起看/);
-            assert.match(observation ?? "", /你在吗/);
-            assert.match(observation ?? "", /reply to msg#sent-1 #sent-1/);
-            assert.match(observation ?? "", /\[mid-turn direct attention: reply-to-agent\]/);
-            assert.equal(executor.drainPendingMessages(), null);
+            assert.match(observation.content, /\[📩 新消息到达\]/);
+            assert.match(observation.content, /前面这句也要一起看/);
+            assert.match(observation.content, /你在吗/);
+            assert.match(observation.content, /reply to msg#sent-1 #sent-1/);
+            assert.match(observation.content, /\[mid-turn direct attention: reply-to-agent\]/);
+            assert.equal(await executor.drainPendingMessages(), null);
             assert.deepEqual(drained, [{ ids: ["msg-1", "msg-2"], source: "observation" }]);
         });
 
-        it("#6b non-direct pending messages stay on the next-turn injection path", () => {
+        it("#6b non-direct pending messages stay on the next-turn injection path", async () => {
             const executor = new CodeActExecutor("chat1");
             const drained: Array<{ ids: string[]; source: string }> = [];
             executor.setPendingMessageDrainHandler((messages, source) => {
@@ -230,17 +231,18 @@ describe("S3: Sandbox 多实例 + CodeActExecutor", () => {
                 timestamp: "2026-05-13T10:00:00.000Z",
             });
 
-            assert.equal(executor.drainPendingMessagesForObservation(), null);
+            assert.equal(await executor.drainPendingMessagesForObservation(), null);
 
-            const nextTurn = executor.drainPendingMessages();
+            const nextTurn = await executor.drainPendingMessages();
+            assert.ok(nextTurn);
 
-            assert.match(nextTurn ?? "", /\[📩 新消息到达\]/);
-            assert.match(nextTurn ?? "", /普通插话/);
-            assert.doesNotMatch(nextTurn ?? "", /mid-turn direct attention/);
+            assert.match(nextTurn.content, /\[📩 新消息到达\]/);
+            assert.match(nextTurn.content, /普通插话/);
+            assert.doesNotMatch(nextTurn.content, /mid-turn direct attention/);
             assert.deepEqual(drained, [{ ids: ["msg-1"], source: "turn" }]);
         });
 
-        it("#6c direct pending messages stay highlighted if they miss current observation", () => {
+        it("#6c direct pending messages stay highlighted if they miss current observation", async () => {
             const executor = new CodeActExecutor("chat1");
 
             executor.pushPendingMessage({
@@ -252,14 +254,16 @@ describe("S3: Sandbox 多实例 + CodeActExecutor", () => {
                 directReason: "@mention",
             });
 
-            const nextTurn = executor.drainPendingMessages();
+            const nextTurn = await executor.drainPendingMessages();
+            assert.ok(nextTurn);
 
-            assert.match(nextTurn ?? "", /\[mid-turn direct attention: @mention\]/);
-            assert.match(nextTurn ?? "", /看一下我这条/);
+            assert.match(nextTurn.content, /\[mid-turn direct attention: @mention\]/);
+            assert.match(nextTurn.content, /看一下我这条/);
         });
 
-        it("#6c.1 pending sticker messages use cached descriptions", () => {
+        it("#6c.1 pending sticker messages use cached descriptions", async () => {
             const executor = new CodeActExecutor("chat1");
+            (executor as any).visionConfig = { stickerMode: "vision_cache" };
             (executor as any).memory = {
                 getStickerDescription: (uniqueFileId: string) => uniqueFileId === "sticker-known"
                     ? { description: "比心示好的温柔贴纸", emojis: ["🫶"] }
@@ -280,14 +284,15 @@ describe("S3: Sandbox 多实例 + CodeActExecutor", () => {
                 }),
             });
 
-            const nextTurn = executor.drainPendingMessages();
+            const nextTurn = await executor.drainPendingMessages();
+            assert.ok(nextTurn);
 
-            assert.match(nextTurn ?? "", /贴纸 🫶: 比心示好的温柔贴纸/);
-            assert.doesNotMatch(nextTurn ?? "", /file-sticker/);
-            assert.doesNotMatch(nextTurn ?? "", /uniqueFileId/);
+            assert.match(nextTurn.content, /贴纸 🫶: 比心示好的温柔贴纸/);
+            assert.doesNotMatch(nextTurn.content, /file-sticker/);
+            assert.doesNotMatch(nextTurn.content, /uniqueFileId/);
         });
 
-        it("#6d buildAvailableStickers filters sendable stickers before randomly selecting 12", () => {
+        it("#6d allow_listed filters disabled and unavailable stickers before sampling 12", () => {
             const memory = createTestMemory("executor-sticker-availability");
             const originalRandom = Math.random;
             try {
@@ -311,8 +316,16 @@ describe("S3: Sandbox 多实例 + CodeActExecutor", () => {
                 }
                 for (let i = 0; i < 6; i++) {
                     memory.setStickerDescription(`missing-${i}`, `missing ${i}`, ["🙏"], true);
+                    memory.setStickerDescription(`video-${i}`, `video ${i}`, ["🙏"], true);
                 }
 
+                // A disabled entry is still sendable under the default allow_all policy.
+                memory.setStickerDescription("disabled-only", "disabled", ["🦉"], false);
+                const onlyDisabled = makeTask("chat1", [{ action: "REPLY", suggestedEmojis: ["🦉"] }]);
+                assert.equal((executor as any).buildAvailableStickers(onlyDisabled)?.[0]?.uniqueFileId, "disabled-only");
+
+                (executor as any).visionConfig = { stickerSendingMode: "allow_listed" };
+                assert.equal((executor as any).buildAvailableStickers(onlyDisabled), undefined);
                 const stickers = (executor as any).buildAvailableStickers(
                     makeTask("chat1", [{ action: "REPLY", suggestedEmojis: ["🙏"] }]),
                 );
