@@ -7,6 +7,12 @@
 
 declare const fs: {
     /**
+     * 按行预览 UTF-8 文件。offset 从 1 开始，最多 2000 行、单行 2000 字符、共 50 KiB。nextOffset 为 null 表示读完。
+     * 用 fs.readFile 取得未裁剪的原文进行程序处理。大文件优先在程序内筛选后再打印。
+     */
+    readLines(path: string, options?: { offset?: number; limit?: number }): { text: string; nextOffset: number | null };
+
+    /**
      * 读取文件内容。
      * @param path - 文件路径（相对于 workspace/ 或绝对路径）
      * @returns 文件内容字符串（UTF-8）

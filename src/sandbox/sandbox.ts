@@ -9,6 +9,9 @@
  * - Worker → Host: result, notify, input_request, print, host_call
  */
 
+import type { InterruptedSendPayload } from "./send-interrupt.js";
+import { randomUUID } from "node:crypto";
+import { OutputCapture, SHELL_BYTES, TOOL_BUDGET, ToolOutputs, compactOutput, sandboxOutputs } from "../core/tool-output.js";
 import { spawn as cpSpawn, ChildProcess } from "node:child_process";
 import { createInterface, Interface } from "node:readline";
 import { EventEmitter } from "node:events";
@@ -58,6 +61,7 @@ export interface ExecutionResult {
     output: string;
     /** 是否有错误 */
     error: boolean;
+    interruptedSend?: Pick<InterruptedSendPayload, "method" | "chatId">;
 }
 
 export interface SandboxExecuteOptions {
@@ -108,6 +112,7 @@ interface WorkerMessage {
     id?: string;
     output?: string;
     error?: boolean;
+    interruptedSend?: ExecutionResult["interruptedSend"];
     extendSteps?: number;
     timeoutMs?: number;
     event?: Record<string, unknown>;
@@ -136,7 +141,10 @@ interface PtyTab {
         reject: (err: Error) => void;
         timer?: ReturnType<typeof setTimeout>;
     } | null;
+    // Small look-behind only: a PTY sentinel may straddle adjacent chunks.
     outputBuffer: string;
+    capture?: OutputCapture;
+    scrollbackBytes: number;
     /** 超时后保存的 sentinel ID，用于检测迟到的命令完成 */
     lastSentinelId?: string;
     /** 后台 shell.runBackground() 命令的监视器（非阻塞，完成/超时时 emit shell_wake） */
@@ -215,6 +223,11 @@ export class Sandbox extends EventEmitter {
     private ptyEnv: Record<string, string> = {};
     /** chatId（用于创建 per-chat home 目录） */
     private chatId: string;
+    private readonly outputNamespace = randomUUID();
+
+    outputsFor(scopeId?: string): ToolOutputs {
+        return sandboxOutputs(this.outputNamespace, scopeId);
+    }
 
     constructor(projectRoot?: string, chatId?: string, sandboxEnv?: Record<string, string>, hostOnlyKeys?: string[]) {
         super();
@@ -327,7 +340,7 @@ export class Sandbox extends EventEmitter {
         this.child = cpSpawn(process.execPath, [tsxCliPath, workerPath], {
             stdio: ["pipe", "pipe", "pipe"],
             cwd: workspaceDir,
-            env: this.buildWorkerEnv(),
+            env: { ...this.buildWorkerEnv(), SANDBOX_OUTPUT_NAMESPACE: this.outputNamespace },
         });
 
         this.child.stderr?.on("data", (data: Buffer) => {
@@ -492,6 +505,7 @@ export class Sandbox extends EventEmitter {
             state: "idle",
             scrollback: [],
             scrollbackBase: 0,
+            scrollbackBytes: 0,
             pendingRequest: null,
             outputBuffer: "",
             lastSentinelId: undefined,
@@ -516,6 +530,7 @@ export class Sandbox extends EventEmitter {
             if (tab.monitor) {
                 this.fireShellWake(tab, "exit", exitCode);
             }
+            tab.capture?.discard();
             tab.state = "idle";
             this.ptyTabs.delete(tabId);
         });
@@ -577,6 +592,7 @@ export class Sandbox extends EventEmitter {
                 pending.resolve({
                     output: msg.output ?? "",
                     error: msg.error ?? false,
+                    ...(msg.interruptedSend ? { interruptedSend: msg.interruptedSend } : {}),
                 });
             }
         } else if (msg.type === "notify" && msg.event) {
@@ -711,7 +727,7 @@ export class Sandbox extends EventEmitter {
      * 使用 sentinel 标记检测命令完成，提取输出、退出码和当前 cwd。
      * 结果末尾附加 [cwd: /current/path]。
      */
-    async executeShell(command: string, timeout: number = 30000): Promise<ExecutionResult> {
+    async executeShell(command: string, timeout: number = 30000, scopeId?: string): Promise<ExecutionResult> {
         assertManagedBilibiliShell(command);
         let tab = this.ptyTabs.get("default");
         if (!tab) {
@@ -739,7 +755,7 @@ export class Sandbox extends EventEmitter {
         return new Promise<ExecutionResult>((resolve, reject) => {
             const timer = setTimeout(() => {
                 // eslint-disable-next-line no-control-regex
-                let partialOutput = tab!.outputBuffer.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+                const partialOutput = this.finishTabCapture(tab!, tab!.outputBuffer).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
                 tab!.outputBuffer = "";
                 tab!.pendingRequest = null;
                 tab!.state = "busy";
@@ -752,6 +768,7 @@ export class Sandbox extends EventEmitter {
             }, timeout);
 
             tab!.outputBuffer = "";
+            tab!.capture = this.outputsFor(scopeId).capture(SHELL_BYTES, true);
             tab!.pendingRequest = { id, command, resolve, reject, timer };
 
             const wrappedCommand = `${command}\necho '${sentinel}'_$?_$(pwd)__\n`;
@@ -759,105 +776,89 @@ export class Sandbox extends EventEmitter {
         });
     }
 
-    /**
-     * Per-tab PTY 数据处理：scrollback + sentinel 检测
-     */
+    /** Strip PTY framing before staging, without trimming a line split across chunks. */
+    private cleanTabChunk(tab: PtyTab, text: string): string {
+        const lines = text.split("\n").filter(line => !line.includes("__SANDBOX_DONE_"));
+        const command = tab.pendingRequest?.command ?? tab.monitor?.command;
+        if (command && !tab.capture?.hasData) {
+            let skip = 0;
+            for (const line of command.trim().split("\n")) {
+                if (lines[skip]?.trim() !== line.trim()) break;
+                skip++;
+            }
+            return lines.slice(skip).join("\n");
+        }
+        return lines.join("\n");
+    }
+
+    private finishTabCapture(tab: PtyTab, remaining: string, budget = TOOL_BUDGET - 256): string {
+        const capture = tab.capture;
+        const last = this.cleanTabChunk(tab, remaining).trimEnd();
+        tab.capture = undefined;
+        if (!capture) return last;
+        capture.push(last);
+        return capture.finish(budget);
+    }
+
     private handleTabData(tab: PtyTab, data: string): void {
         // ─── 始终追加到 scrollback（无论是否有 pendingRequest）───
         // eslint-disable-next-line no-control-regex
         const cleanData = data.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
-        const newLines = cleanData.split("\n");
-        tab.scrollback.push(...newLines);
-        // 限制 scrollback 大小（裁剪时累加 base，保持游标稳定）
-        if (tab.scrollback.length > Sandbox.MAX_SCROLLBACK_LINES) {
-            const removed = tab.scrollback.length - Sandbox.MAX_SCROLLBACK_LINES;
-            tab.scrollback.splice(0, removed);
-            tab.scrollbackBase += removed;
+        const lines = cleanData.slice(-SHELL_BYTES).split("\n");
+        // A single line of JSON may be larger than the entire scrollback budget.
+        for (const line of lines.slice(-Sandbox.MAX_SCROLLBACK_LINES)) {
+            const kept = Buffer.byteLength(line) <= SHELL_BYTES ? line : line.slice(-SHELL_BYTES / 4);
+            tab.scrollback.push(kept);
+            tab.scrollbackBytes += Buffer.byteLength(kept);
+            while (tab.scrollback.length > Sandbox.MAX_SCROLLBACK_LINES || tab.scrollbackBytes > SHELL_BYTES) {
+                tab.scrollbackBytes -= Buffer.byteLength(tab.scrollback.shift()!);
+                tab.scrollbackBase++;
+            }
         }
 
-        // ─── 后台 shell.runBackground() 监视：重置空闲计时器 + 完成检测 ───
-        if (tab.monitor) {
-            this.armIdleTimer(tab);
-            tab.outputBuffer += data;
-            const sentinel = `__SANDBOX_DONE_${tab.monitor.sentinelId}`;
-            const sentinelRegex = new RegExp(
-                `${sentinel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}_(\\d+)_(.+?)__`
-            );
-            const match = tab.outputBuffer.match(sentinelRegex);
-            if (match) {
-                const exitCode = parseInt(match[1], 10);
-                tab.outputBuffer = "";
+        if (tab.monitor || tab.pendingRequest) {
+            if (tab.monitor) this.armIdleTimer(tab);
+            tab.outputBuffer += cleanData;
+            const id = tab.monitor?.sentinelId ?? tab.pendingRequest!.id;
+            // IDs are generated internally as req_<number>. Match before draining:
+            // even a single large PTY event can contain the complete marker.
+            const match = tab.outputBuffer.match(new RegExp(`__SANDBOX_DONE_${id}_(\\d+)_(.+?)__`));
+            if (!match) {
+                if (tab.outputBuffer.length > 16_384) {
+                    // Keep a split sentinel, exit code and PATH_MAX cwd together.
+                    let cut = tab.outputBuffer.length - 8192;
+                    if (/[\uD800-\uDBFF]/.test(tab.outputBuffer[cut - 1])) cut--;
+                    tab.capture?.push(this.cleanTabChunk(tab, tab.outputBuffer.slice(0, cut)));
+                    tab.outputBuffer = tab.outputBuffer.slice(cut);
+                }
+                return;
+            }
+
+            const exitCode = parseInt(match[1], 10);
+            tab.outputBuffer = tab.outputBuffer.slice(0, match.index);
+            if (tab.monitor) {
                 this.fireShellWake(tab, "exit", exitCode);
+                return;
             }
-            return;
-        }
-
-        // ─── 有 pendingRequest：正常 sentinel 检测 ───
-        if (tab.pendingRequest) {
-            tab.outputBuffer += data;
-
-            const sentinel = `__SANDBOX_DONE_${tab.pendingRequest.id}`;
-            const sentinelRegex = new RegExp(
-                `${sentinel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}_(\\d+)_(.+?)__`
-            );
-            const match = tab.outputBuffer.match(sentinelRegex);
-
-            if (match) {
-                const exitCode = parseInt(match[1], 10);
-                const cwd = match[2].trim();
-                if (tab.id === "default") this.shellCwd = cwd;
-
-                const sentinelIdx = tab.outputBuffer.indexOf(match[0]);
-                let output = tab.outputBuffer.slice(0, sentinelIdx).trim();
-
-                const echoLine = `echo '${sentinel}'_$?_$(pwd)__`;
-                // 过滤掉本次 sentinel 行、其 echo 行，以及任何残留的 sentinel
-                // （如 PTY 启动握手 __pty_ready__ 或上一条命令的迟到 sentinel），
-                // 避免它们泄漏进命令输出并破坏后续的命令回显跳过逻辑。
-                output = output.split("\n")
-                    .filter(line => !line.includes(echoLine) && !line.includes("__SANDBOX_DONE_"))
-                    .join("\n")
-                    .trim();
-
-                const commandLines = tab.pendingRequest.command.trim().split("\n");
-                const outputLines = output.split("\n");
-                let skipCount = 0;
-                for (let i = 0; i < commandLines.length && i < outputLines.length; i++) {
-                    if (outputLines[i].trim() === commandLines[i].trim()) {
-                        skipCount++;
-                    } else {
-                        break;
-                    }
-                }
-                if (skipCount > 0) {
-                    output = outputLines.slice(skipCount).join("\n").trim();
-                }
-
-                // eslint-disable-next-line no-control-regex
-                output = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
-
-                const finalOutput = output
-                    ? `${output}\n[cwd: ${cwd}]`
-                    : `[cwd: ${cwd}]`;
-
-                const { resolve, timer } = tab.pendingRequest;
-                if (timer) clearTimeout(timer);
-                tab.pendingRequest = null;
-                tab.outputBuffer = "";
-                tab.state = "idle";
-                tab.lastSentinelId = undefined;
-
-                resolve({
-                    output: finalOutput,
-                    error: exitCode !== 0,
-                });
-            }
+            const cwd = match[2].trim();
+            if (tab.id === "default") this.shellCwd = cwd;
+            const output = this.finishTabCapture(tab, tab.outputBuffer);
+            const { resolve, timer } = tab.pendingRequest!;
+            if (timer) clearTimeout(timer);
+            tab.pendingRequest = null;
+            tab.outputBuffer = "";
+            tab.state = "idle";
+            tab.lastSentinelId = undefined;
+            resolve({
+                output: output ? `${output}\n[cwd: ${cwd}]` : `[cwd: ${cwd}]`,
+                error: exitCode !== 0,
+            });
             return;
         }
 
         // ─── 无 pendingRequest + busy 状态：检测迟到的 sentinel（自动恢复 idle）───
         if (tab.state === "busy" && tab.lastSentinelId) {
-            tab.outputBuffer += data;
+            tab.outputBuffer = (tab.outputBuffer + data).slice(-8192);
             const sentinel = `__SANDBOX_DONE_${tab.lastSentinelId}`;
             if (tab.outputBuffer.includes(sentinel)) {
                 tab.state = "idle";
@@ -897,6 +898,9 @@ export class Sandbox extends EventEmitter {
         const mon = tab.monitor;
         if (!mon) return;
 
+        const recentOutput = reason === "exit"
+            ? this.finishTabCapture(tab, tab.outputBuffer, 2000)
+            : compactOutput(this.scrollbackSince(tab, mon.cursorAtStart).slice(-2000), 2048);
         if (reason === "exit") {
             if (mon.idleTimer) clearTimeout(mon.idleTimer);
             if (mon.hardTimer) clearTimeout(mon.hardTimer);
@@ -916,7 +920,7 @@ export class Sandbox extends EventEmitter {
             }
         }
 
-        const recentOutput = this.scrollbackSince(tab, mon.cursorAtStart).slice(-2000);
+        if (reason === "exit") tab.outputBuffer = "";
         const event: ShellWakeEvent = {
             tabId: tab.id,
             reason,
@@ -979,6 +983,7 @@ export class Sandbox extends EventEmitter {
             hardFired: false,
             cursorAtStart: tab.scrollbackBase + tab.scrollback.length,
         };
+        tab.capture = new ToolOutputs(this.outputNamespace + ":background").capture(SHELL_BYTES, true);
         tab.monitor = mon;
 
         if (maxDuration > 0) {
@@ -993,6 +998,8 @@ export class Sandbox extends EventEmitter {
 
     /** 清理某个 tab 的后台监视器计时器（不发 wake） */
     private clearMonitor(tab: PtyTab): void {
+        tab.capture?.discard();
+        tab.capture = undefined;
         if (!tab.monitor) return;
         if (tab.monitor.idleTimer) clearTimeout(tab.monitor.idleTimer);
         if (tab.monitor.hardTimer) clearTimeout(tab.monitor.hardTimer);

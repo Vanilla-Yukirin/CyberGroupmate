@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { AUTO_BUDGET, TOOL_BUDGET, TURN_BUDGET, ToolOutputs, compactOutput, writeValues, type OutputOptions, type OutputCapture } from "../core/tool-output.js";
 import { Script, createContext, type Context } from "node:vm";
 import { createLogger } from "../core/logger.js";
 import { normalizeProgrammaticTimestamps } from "../core/timezone.js";
@@ -45,8 +48,25 @@ export class MetaSandbox {
      */
     private pendingAsyncErrors: string[] = [];
 
-    constructor(apiContext: Record<string, unknown>) {
-        const metaApi = Object.freeze(this.decorateApiContext({ ...apiContext }));
+    private readonly running = new AsyncLocalStorage<{
+        storage: ToolOutputs;
+        combined: OutputCapture;
+        logs: MetaSandboxConsoleEntry[];
+        loggedBytes: number;
+        closed: boolean;
+    }>();
+    private storage: ToolOutputs;
+
+    constructor(apiContext: Record<string, unknown>, private readonly outputOptions: OutputOptions = {}) {
+        this.storage = new ToolOutputs(randomUUID(), outputOptions);
+        // Readers have no automatic echo: code can filter the returned window before printing.
+        const metaApi = Object.freeze({
+            ...this.decorateApiContext({ ...apiContext }),
+            outputs: Object.freeze({
+                read: (...args: Parameters<ToolOutputs["read"]>) => this.activeOutput().storage.read(...args),
+                search: (...args: Parameters<ToolOutputs["search"]>) => this.activeOutput().storage.search(...args),
+            }),
+        });
         this.apiGlobalNames = new Set(Object.keys(metaApi));
         this.scopeUnscopables = Object.create(null) as Record<string, true>;
         for (const key of Object.keys(metaApi)) {
@@ -113,7 +133,7 @@ export class MetaSandbox {
                             const result = normalizeProgrammaticTimestamps(
                                 await (child as (...params: unknown[]) => unknown).apply(value, args)
                             );
-                            this.pushConsoleEntry("log", [`[meta-api] ${childPath} ->`, result]);
+                            this.pushConsoleEntry("log", [result], AUTO_BUDGET, `[meta-api] ${childPath} -> `);
                             return result;
                         })();
                         // 安全 catch：挂上反应即视为已处理，agent 未 await 的悬空拒绝不再升级为
@@ -124,7 +144,7 @@ export class MetaSandbox {
                         // 与当轮 Error 输出轻度重复（无法区分是否被 await），条目带方法名归属，
                         // 视为信息增量。
                         invocation.catch((error) => {
-                            const message = error instanceof Error ? error.message : String(error);
+                            const message = compactOutput(error instanceof Error ? error.message : String(error));
                             log.warn("Meta API async rejection (agent 未 await?)", {
                                 method: childPath,
                                 sessionId: callSessionId,
@@ -151,6 +171,7 @@ export class MetaSandbox {
 
     beginSession(sessionId: string): void {
         this.activeSessionId = sessionId;
+        this.storage = new ToolOutputs(randomUUID(), this.outputOptions);
         this.outputLedger = [];
         this.pendingAsyncErrors = [];
         (this.context as Record<string, unknown>).__metaScope = this.createSessionScope();
@@ -161,6 +182,7 @@ export class MetaSandbox {
             return;
         }
         this.activeSessionId = null;
+        this.storage = new ToolOutputs(randomUUID(), this.outputOptions);
         (this.context as Record<string, unknown>).__metaScope = this.createSessionScope();
         this.outputLedger = [];
         this.pendingAsyncErrors = [];
@@ -184,17 +206,21 @@ export class MetaSandbox {
         return drained;
     }
 
+    boundObservation(text: string, prefix: string): string {
+        return this.storage.preview(text, TURN_BUDGET - Buffer.byteLength(prefix));
+    }
+
     async execute(code: string, options?: MetaSandboxOptions): Promise<MetaSandboxExecutionResult> {
         const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
         const logs: MetaSandboxConsoleEntry[] = [];
-        this.installLogBuffer(logs);
+        const state = { storage: this.storage, combined: this.storage.capture(TURN_BUDGET - 64), logs, loggedBytes: 0, closed: false };
 
         try {
             const script = new Script(this.wrapCode(code), {
                 filename: "meta-agent.js",
             });
 
-            const execution = script.runInContext(this.context, { timeout: timeoutMs });
+            const execution = this.running.run(state, () => script.runInContext(this.context, { timeout: timeoutMs }));
             let timeout: NodeJS.Timeout | undefined;
             const result = await Promise.race([
                 Promise.resolve(execution),
@@ -206,25 +232,27 @@ export class MetaSandbox {
                 if (timeout) clearTimeout(timeout);
             });
 
-            const output = formatOutput(result, logs);
+            if (result !== undefined || !logs.length) {
+                if (logs.length) state.combined.push("\n");
+                if (result === undefined) state.combined.push("(no output)");
+                else {
+                    const returned = state.storage.capture();
+                    writeValues(returned, [result]);
+                    state.combined.push(returned.finish());
+                }
+            }
+            const output = state.combined.finish();
             this.recordOutput(output, false);
-            return {
-                output,
-                error: false,
-                logs,
-            };
+            return { output, error: false, logs };
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = state.storage.preview(error instanceof Error ? error.message : String(error));
             log.warn("Meta sandbox execution failed", { error: message });
-            const output = formatErrorOutput(message, logs);
+            state.combined.push((logs.length ? "\n" : "") + "Error: " + message);
+            const output = state.combined.finish();
             this.recordOutput(output, true);
-            return {
-                output,
-                error: true,
-                logs,
-            };
+            return { output, error: true, logs };
         } finally {
-            this.installLogBuffer(null);
+            state.closed = true;
         }
     }
 
@@ -262,43 +290,22 @@ export class MetaSandbox {
         } as Console;
     }
 
-    private installLogBuffer(buffer: MetaSandboxConsoleEntry[] | null): void {
-        Object.defineProperty(this.context, "__metaSandboxLogs", {
-            value: buffer,
-            writable: true,
-            configurable: true,
-            enumerable: false,
-        });
+    private activeOutput() {
+        const state = this.running.getStore();
+        if (!state || state.closed || state.storage !== this.storage) throw new Error("Output session closed");
+        return state;
     }
 
-    private pushConsoleEntry(level: MetaSandboxConsoleEntry["level"], args: unknown[]): void {
-        const bucket = Reflect.get(this.context, "__metaSandboxLogs") as MetaSandboxConsoleEntry[] | null | undefined;
-        if (!bucket) {
-            return;
-        }
-
-        bucket.push({
-            level,
-            text: args.map(stringifyForConsole).join(" "),
-        });
-    }
-}
-
-function stringifyForConsole(value: unknown): string {
-    if (typeof value === "string") {
-        return value;
-    }
-    if (value instanceof Error) {
-        return value.stack ?? value.message;
-    }
-    if (typeof value === "undefined") {
-        return "undefined";
-    }
-
-    try {
-        return JSON.stringify(value);
-    } catch {
-        return String(value);
+    private pushConsoleEntry(level: MetaSandboxConsoleEntry["level"], args: unknown[], budget = TOOL_BUDGET, prefix = ""): void {
+        const state = this.running.getStore();
+        if (!state || state.closed || state.storage !== this.storage) return;
+        const line = state.storage.capture(budget - Buffer.byteLength(prefix));
+        writeValues(line, args);
+        const text = prefix + line.finish();
+        state.combined.push((state.loggedBytes ? "\n" : "") + `[${level}] ${text}`);
+        // The structured dashboard log is bounded independently of the combined model output.
+        state.loggedBytes += Buffer.byteLength(text) + 10;
+        if (state.loggedBytes <= TURN_BUDGET) state.logs.push({ level, text });
     }
 }
 
@@ -419,23 +426,4 @@ function braceDelta(line: string): number {
         if (ch === "}") delta -= 1;
     }
     return delta;
-}
-
-function formatOutput(result: unknown, logs: MetaSandboxConsoleEntry[]): string {
-    const consoleOutput = logs.map((entry) => `[${entry.level}] ${entry.text}`).join("\n");
-    const valueOutput = typeof result === "undefined" ? "(no output)" : stringifyForConsole(result);
-
-    if (!consoleOutput) {
-        return valueOutput;
-    }
-    if (valueOutput === "(no output)") {
-        return consoleOutput;
-    }
-    return `${consoleOutput}\n${valueOutput}`;
-}
-
-function formatErrorOutput(message: string, logs: MetaSandboxConsoleEntry[]): string {
-    const consoleOutput = logs.map((entry) => `[${entry.level}] ${entry.text}`).join("\n");
-    const errorLine = `Error: ${message}`;
-    return consoleOutput ? `${consoleOutput}\n${errorLine}` : errorLine;
 }

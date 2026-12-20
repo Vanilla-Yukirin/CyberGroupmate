@@ -22,6 +22,7 @@ export const NOTEBOOK_RESERVED_NAMES = new Set([
     "memory",
     "privacy",
     "shell",
+    "outputs",
     "telegram",
     "discord",
     "feishu",

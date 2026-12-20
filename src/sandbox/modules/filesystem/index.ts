@@ -8,6 +8,7 @@
 
 import {
     readFileSync,
+    openSync, closeSync, readSync, realpathSync, fstatSync, constants,
     writeFileSync,
     appendFileSync,
     readdirSync,
@@ -166,7 +167,71 @@ function applyUnifiedPatch(original: string, diff: string): string {
 
 // ─── API 实现 ───
 
+/**
+ * Page a text file without decoding or splitting the entire file. fs.readFile
+ * remains the programmatic API and never silently shortens a caller's input.
+ */
+export function readLines(path: string, { offset = 1, limit = 2000 }: { offset?: number; limit?: number } = {}) {
+    if (!Number.isSafeInteger(offset) || offset < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 2000) {
+        throw new Error("readLines: offset >= 1, limit 1..2000");
+    }
+    const file = safePath(realpathSync(safePath(path)));
+    if (!statSync(file).isFile()) throw new Error("readLines requires a regular file");
+    const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        const buffer = Buffer.allocUnsafe(16 * 1024);
+        const lines: string[] = [];
+        let remaining = fstatSync(fd).size;
+        let number = 1;
+        let bytes = 0;
+        let line = "";
+        let unfinished = false;
+        let more = false;
+        const flush = () => {
+            if (number >= offset) {
+                if (lines.length >= limit) return false;
+                const clean = line.replace(/\r$/, "");
+                let text = clean;
+                if (clean.length > 2000) {
+                    text = clean.slice(0, 2000).replace(/[\uD800-\uDBFF]$/, "") + "…[line truncated]";
+                }
+                const entry = `${number}: ${text}`;
+                bytes += Buffer.byteLength(entry) + (lines.length ? 1 : 0);
+                if (bytes > 50 * 1024) return false;
+                lines.push(entry);
+            }
+            number++;
+            line = "";
+            unfinished = false;
+            return true;
+        };
+        while (remaining > 0 && !more) {
+            const n = readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
+            if (!n) break;
+            remaining -= n;
+            const chunk = decoder.decode(buffer.subarray(0, n), { stream: remaining > 0 });
+            if (chunk.includes("\0")) throw new Error("readLines cannot read binary data");
+            for (let start = 0; start < chunk.length;) {
+                const newline = chunk.indexOf("\n", start);
+                const end = newline < 0 ? chunk.length : newline;
+                if (number >= offset && line.length < 2002) {
+                    line += chunk.slice(start, Math.min(end, start + 2002 - line.length));
+                }
+                unfinished = true;
+                if (newline < 0) break;
+                if (!flush()) { more = true; break; }
+                start = end + 1;
+            }
+        }
+        if (!more && unfinished) more = !flush();
+        return { text: lines.join("\n"), nextOffset: more ? number : null };
+    } finally { closeSync(fd); }
+}
+
 export const filesystem = {
+    readLines,
+
     /**
      * 读取文件内容
      */

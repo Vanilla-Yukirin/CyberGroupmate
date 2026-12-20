@@ -20,7 +20,7 @@ export function buildShellWakeDescription(event: ShellWakeEvent): string {
             return (
                 `你之前用 shell.runBackground 在后台 tab "${event.tabId}" 启动的命令已结束` +
                 `（退出码 ${event.exitCode ?? "未知"}）：\`${event.command}\`。` +
-                `用 shell.read("${event.tabId}") 查看完整输出并决定下一步。${tail}`
+                `用 shell.read("${event.tabId}") 查看近期输出。若附有结果编号，用 outputs.read 或 outputs.search 按需读取。${tail}`
             );
         case "idle":
             return (

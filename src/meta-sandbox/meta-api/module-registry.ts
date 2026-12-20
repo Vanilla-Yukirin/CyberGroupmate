@@ -37,6 +37,9 @@ export function loadMetaApiModuleRegistry(): ModuleEntry[] {
         })
         .filter((entry) => entry.name !== "default");
 
+    // Both sandboxes expose the same scoped read/search interface.
+    const outputs = "outputs/outputs.d.ts";
+    metaApiRegistryCache.push(...parseDtsFile(readFileSync(join(__dirname, "../../sandbox/modules", outputs), "utf-8"), outputs));
     return metaApiRegistryCache;
 }
 

@@ -410,6 +410,42 @@ describe("Sandbox", () => {
         assert.ok(result.output.includes("[cwd:"));
     });
 
+    it("streams long PTY lines into a handle readable only by the originating worker task", async () => {
+        const sb = await makeSandbox();
+        const result = await sb.executeShell("printf '%s' start{1..25000}; echo ' marker_end'", 30000, "large");
+        assert.equal(result.error, false);
+        assert.ok(Buffer.byteLength(result.output) <= 8192);
+        assert.match(result.output, /marker_end/);
+        const id = /out_[a-f0-9]{32}/.exec(result.output)?.[0];
+        assert.ok(id);
+        const code = `
+const hit = outputs.search("${id}", {keyword:"start25000 marker_end"}).matches[0];
+console.log(hit.offset > 200000, outputs.read("${id}", {offset:hit.offset}).text);
+`;
+        const read = await sb.execute(code, 30000, { scopeId: "large" });
+        assert.equal(read.error, false, read.output);
+        assert.match(read.output, /true start25000 marker_end/);
+        assert.equal((await sb.execute(code, 30000, { scopeId: "other" })).error, true);
+        const printed = await sb.execute('console.log({data: "word ".repeat(10000), n: 42})', 30000, { scopeId: "large" });
+        assert.ok(Buffer.byteLength(printed.output) <= 8192);
+        const workerId = /out_[a-f0-9]{32}/.exec(printed.output)?.[0];
+        assert.ok(workerId);
+        assert.equal(JSON.parse(sb.outputsFor("large").read(workerId, {limit: 51200}).text).data.length, 50000);
+    });
+
+    it("preserves send interruption metadata when the original error cannot fit in a preview", async () => {
+        const sb = await makeSandbox();
+        const result = await sb.execute(`
+console.log("before ".repeat(3000));
+throw new Error("__CGM_SEND_INTERRUPTED__" + JSON.stringify({
+    method: "test.send", chatId: "test", text: "very long message ".repeat(2000)
+}));
+`);
+        assert.equal(result.error, true);
+        assert.deepEqual(result.interruptedSend, { method: "test.send", chatId: "test" });
+        assert.ok(Buffer.byteLength(result.output) <= 8192);
+    });
+
     it("should capture shell stderr", async () => {
         const sb = await makeSandbox();
         const result = await sb.executeShell('echo "stderr message" >&2');

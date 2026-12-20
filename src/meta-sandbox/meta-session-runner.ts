@@ -453,8 +453,10 @@ export async function runMetaSession(
                     : asyncErrorSection;
             }
 
+            const prefix = META_SANDBOX_OBSERVATION_MARKER + "\n";
+            observationOutput = sandbox.boundObservation(sanitizePromptTimestamps(observationOutput, "timestamp"), prefix);
             turnRecord.observation = observationOutput;
-            messages.push({ role: "user", content: formatObservation(observationOutput) });
+            messages.push({ role: "user", content: prefix + observationOutput });
             syncMetaCodeActState(sessionId, messages, turns, true);
             emitMetaProgress(sessionId, {
                 turn,
@@ -484,10 +486,6 @@ export async function runMetaSession(
     }
 
     return finalize("max_turns");
-}
-
-function formatObservation(output: string): string {
-    return `[MetaSandbox observation]\n${sanitizePromptTimestamps(output, "timestamp")}`;
 }
 
 function buildAssistantHistoryContent(content: string): string {

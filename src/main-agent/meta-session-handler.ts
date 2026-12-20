@@ -1,3 +1,4 @@
+import { compactOutput } from "../core/tool-output.js";
 import type { LLMConfig, VisionConfig } from "../core/config.js";
 import type { ChatMessage } from "../core/llm.js";
 import { getGroupModelKey, parseChatId } from "../core/chat-id.js";
@@ -354,6 +355,10 @@ function collectMetaSessionHistory(messages: ChatMessage[]): MetaHistoryMessage[
 
 function normalizeMetaSessionHistoryContent(message: Pick<ChatMessage, "role" | "content">): string {
     const content = String(message.content ?? "").trim();
+    if (message.role === "user" && content.startsWith("[MetaSandbox observation]")) {
+        // Handles belong to the ended Meta session. Do not replay an unreachable capability.
+        return compactOutput(content).replace(/out_[0-9a-f]{32}/g, "[expired]");
+    }
     if (!content || isMetaRunnerNotice(content)) {
         return "";
     }

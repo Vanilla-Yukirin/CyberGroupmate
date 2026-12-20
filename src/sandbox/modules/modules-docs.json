@@ -218,6 +218,11 @@
     "description": "filesystem.d.ts — 文件系统操作模块类型定义 所有路径操作限定在 workspace/ 目录下。 支持相对路径（相对于 workspace/）和绝对路径。",
     "methods": [
       {
+        "name": "readLines",
+        "brief": "按行预览 UTF-8 文件。offset 从 1 开始，最多 2000 行、单行 2000 字符、共 50 KiB。nextOffset 为 null 表示读完。 用 fs.readFile 取得未裁剪的原文进行程序处理。大文件优先在程序内筛选后再打印。",
+        "fullDoc": "```typescript\nreadLines(path: string, options?: { offset?: number; limit?: number }): { text: string; nextOffset: number | null }\n```\n\n\n按行预览 UTF-8 文件。offset 从 1 开始，最多 2000 行、单行 2000 字符、共 50 KiB。nextOffset 为 null 表示读完。\n用 fs.readFile 取得未裁剪的原文进行程序处理。大文件优先在程序内筛选后再打印。"
+      },
+      {
         "name": "readFile",
         "brief": "读取文件内容。",
         "fullDoc": "```typescript\nreadFile(path: string, options?: {\n        /** 起始行号（1-based） */\n        startLine?: number;\n        /** 结束行号（1-based，含） */\n        endLine?: number;\n        /** 是否在返回结果中附带行号前缀 */\n        withLineNumbers?: boolean;\n    }): string\n```\n\n\n读取文件内容。\n\n**参数：**\n- `path`: 文件路径（相对于 workspace/ 或绝对路径）\n- **返回值**: 文件内容字符串（UTF-8）\n\n**示例：**\n```typescript\nconst content = fs.readFile(\"skills/myskill/index.ts\");\nconsole.log(content);\n```"
@@ -510,6 +515,22 @@
       }
     ],
     "typeDefs": "interface OneBotMessageAck {\n    /** 实际发送载荷中的真实 @ 目标；空数组表示没有 @。仅发送回执，不证明 bot 已回复。 */\n    mentions?: Array<{ userId: string; isAll?: boolean }>;\n    senderUserId?: string;\n    message_id?: unknown;\n    id?: unknown;\n    chatId?: string | number;\n    group_id?: string | number;\n    user_id?: string | number;\n}\n\ninterface OneBotMediaPayload {\n    type?: string;\n    file?: string;\n    url?: string;\n    caption?: string;\n    fileName?: string;\n}\n\ninterface OneBotRawMessage {\n    message_id?: string | number;\n    real_id?: string | number;\n    time?: number;\n    message_type?: \"private\" | \"group\" | string;\n    sender?: Record<string, unknown>;\n    message?: unknown;\n    raw_message?: string;\n    /** 解析后的 OneBot 消息段数组。 */\n    messageSegments?: OneBotMessageSegment[];\n    /** 从 text/at/face/mface 等段提取的人类可读文本。 */\n    text?: string;\n    /** 消息里出现的 @ 对象，含 \"all\" 和当前 bot 被 @ 的标记。 */\n    mentions?: Array<{\n        userId: string;\n        rawUserId: string;\n        displayName?: string;\n        isAll?: boolean;\n        isSelf?: boolean;\n    }>;\n    /** 是否 @ 了当前 bot 或 @ 全体成员。 */\n    mentionsAgent?: boolean;\n    replyToMessageId?: string;\n    mediaInfo?: Record<string, unknown>;\n    [key: string]: unknown;\n}\n\ninterface OneBotMessageSegment {\n    type: string;\n    data?: Record<string, unknown>;\n}\n\ntype OneBotMessage = string | OneBotMessageSegment[];\n\ninterface OneBotSendMessageOptions {\n    /** 回复指定消息 ID。会在消息段数组前自动插入 OneBot reply 段。 */\n    replyTo?: string | number;\n    /** 发送前自动插入一个或多个 @ 段。支持 QQ 号、\"all\"、onebot:<qq>、onebot:private:<qq>、数组或逗号分隔字符串。 */\n    mentions?: Array<string | number> | string | number;\n}\n\ntype OneBotNativeParams = Record<string, unknown>;"
+  },
+  {
+    "name": "outputs",
+    "description": "outputs.d.ts — 本次任务的超长输出。仅按 out_… 编号查看，需要时打印选中的部分。",
+    "methods": [
+      {
+        "name": "read",
+        "brief": "分段读取超长输出，按 UTF-8 字节从 0 开始，默认读取 4096 字节，沿 nextOffset 续读。 limit 为 4 到 51200，bytes 是全文字节数。nextOffset 为 null 表示已读完。",
+        "fullDoc": "```typescript\nread(id: string, options?: { offset?: number; limit?: number }): { text: string; offset: number; bytes: number; nextOffset: number | null }\n```\n\n\n分段读取超长输出，按 UTF-8 字节从 0 开始，默认读取 4096 字节，沿 nextOffset 续读。\nlimit 为 4 到 51200，bytes 是全文字节数。nextOffset 为 null 表示已读完。\n\n**示例：**\n```typescript\nconsole.log(outputs.read(id, { offset: 0, limit: 1024 }).text);\n```"
+      },
+      {
+        "name": "search",
+        "brief": "按字面关键词查找超长输出，返回命中的字节位置和片段，可用 nextOffset 续查。 keyword 最多 512 字节。limit 为 1 到 20，默认 10。按需打印命中片段。",
+        "fullDoc": "```typescript\nsearch(id: string, options: { keyword: string; offset?: number; limit?: number }): { matches: { offset: number; excerpt: string }[]; nextOffset: number | null }\n```\n\n\n按字面关键词查找超长输出，返回命中的字节位置和片段，可用 nextOffset 续查。\nkeyword 最多 512 字节。limit 为 1 到 20，默认 10。按需打印命中片段。\n\n**示例：**\n```typescript\nconsole.log(outputs.search(id, { keyword: \"Error\" }).matches);\n```"
+      }
+    ]
   },
   {
     "name": "privacy",

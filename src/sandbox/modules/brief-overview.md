@@ -59,6 +59,7 @@ modules/emergency.d.ts — 紧急拉黑模块类型定义 遇到你无法处理�
 ## fs
 filesystem.d.ts — 文件系统操作模块类型定义 所有路径操作限定在 workspace/ 目录下。 支持相对路径（相对于 workspace/）和绝对路径。
 
+- `readLines`: 按行预览 UTF-8 文件。offset 从 1 开始，最多 2000 行、单行 2000 字符、共 50 KiB。nextOffset 为 null 表示读完。 用 fs.readFile 取得未裁剪的原文进行程序处理。大文件优先在程序内筛选后再打印。
 - `readFile`: 读取文件内容。
 - `writeFile`: 写入文件。如果目标目录不存在会自动创建。
 - `writeFileBinary`: 以二进制模式写入文件（base64 字符串 → 二进制字节）。 **保存 Telegram 下载媒体时必须用这个方法**，不能用 writeFile()。 `telegram.downloadMedia()` / `telegram.downloadAsBuffer()` 返回的 `data.buffer` 是 base64 字符串； 若用 `fs.writeFile(path, data.buffer)` 写入，会把 base64 文本当 UTF-8 存储，导致图片/文件损坏。
@@ -128,6 +129,12 @@ onebot.d.ts — QQ / OneBot 平台 API 系统注入的 OneBot host proxy 接口�
 - `sendTyping`: OneBot 无 typing 指示，此方法为 no-op。
 - `deleteMessages`: 撤回消息。
 - `downloadMedia`: 下载 QQ 媒体到 CyberGroupmate 本机 workspace/Downloads/。 mediaRef 可以是图片/媒体 file、URL、base64/data URL，也可以直接传 OneBot 消息 ID； 传消息 ID 时会通过 NapCat get_msg 解析消息里的图片/媒体段。
+
+## outputs
+outputs.d.ts — 本次任务的超长输出。仅按 out_… 编号查看，需要时打印选中的部分。
+
+- `read`: 分段读取超长输出，按 UTF-8 字节从 0 开始，默认读取 4096 字节，沿 nextOffset 续读。 limit 为 4 到 51200，bytes 是全文字节数。nextOffset 为 null 表示已读完。
+- `search`: 按字面关键词查找超长输出，返回命中的字节位置和片段，可用 nextOffset 续查。 keyword 最多 512 字节。limit 为 1 到 20，默认 10。按需打印命中片段。
 
 ## privacy
 modules/privacy.d.ts — 隐私分级模块类型定义 全局 visibility 兜底：系统会按 chat 分级（private / shared）在代码层拦截跨会话的隐私泄露。 你不需要手动检查权限——读取其它私密会话的数据会被自动过滤/遮蔽，从私密会话向外发送/派发会直接报错。 本模块让你可以「主动收紧」：把某个会话标记为敏感（只进不出），以及查询某会话当前的隐私状态。

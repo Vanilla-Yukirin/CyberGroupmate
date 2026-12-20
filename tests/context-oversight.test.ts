@@ -201,8 +201,8 @@ describe("runCodeActSession in-session guard", () => {
             }));
         });
 
-        // 每轮 observation 约 5000 tokens（20000 字符 ASCII），2 轮必然超过 3000×0.85
-        const bigOutput = "Z".repeat(20000);
+        // 单轮不触发工具预览限制，连续两轮仍能打满小窗口，独立验证会话裁剪。
+        const bigOutput = "Z ".repeat(3000);
         const sandbox = Object.assign(makeSandbox(), {
             execute: async () => ({ output: bigOutput, executionMs: 0 }),
         });

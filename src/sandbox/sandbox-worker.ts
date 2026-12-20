@@ -9,6 +9,9 @@
  * - Worker → Host: result, notify, input_request, print, host_call
  */
 
+import { randomUUID } from "node:crypto";
+import { parseSendInterruptedPayload, type InterruptedSendPayload } from "./send-interrupt.js";
+import { sandboxOutputs, writeValues } from "../core/tool-output.js";
 import { createInterface } from "node:readline";
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
@@ -37,6 +40,7 @@ let loadedSkills: LoadedSkill[] = [];
 const outputLedger: SandboxQuoteOutput[] = [];
 let outputLedgerCounter = 0;
 const MAX_OUTPUT_LEDGER_ITEMS = 50;
+const outputNamespace = process.env.SANDBOX_OUTPUT_NAMESPACE || randomUUID();
 
 
 
@@ -99,6 +103,7 @@ interface ResultMessage {
     id: string;
     output: string;
     error: boolean;
+    interruptedSend?: Pick<InterruptedSendPayload, "method" | "chatId">;
     extendSteps?: number;
     timeoutMs?: number;
 }
@@ -220,7 +225,7 @@ function rehydrateNotebookFunctions(
     scope: NotebookScopeState,
     runtimeBindings: Record<string, unknown>,
     notebookWith: object,
-    outputLines: string[],
+    outputLines: { push(line: string): void },
 ): void {
     const runtimeNames = Object.keys(runtimeBindings);
     const runtimeValues = runtimeNames.map((name) => runtimeBindings[name]);
@@ -473,7 +478,19 @@ function getWorkspace(): string {
 // ─── 代码执行 ───
 
 async function executeCode(id: string, code: string, scopeId?: string): Promise<void> {
-    const outputLines: string[] = [];
+    const outputs = sandboxOutputs(outputNamespace, scopeId);
+    const capture = outputs.capture();
+    let hasOutput = false;
+    const separate = () => {
+        if (hasOutput) capture.push("\n");
+        hasOutput = true;
+    };
+    const outputLines = {
+        push(line: string) {
+            separate();
+            capture.push(line);
+        },
+    };
     const executionControl: { extendSteps: number; timeoutMs?: number } = { extendSteps: 0 };
     let activeNotebookScope: NotebookScopeState | null = null;
     let activeExecGuard = "";
@@ -487,12 +504,8 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
     };
 
     const captureLog = (...args: unknown[]) => {
-        const line = args
-            .map((a) =>
-                typeof a === "string" ? a : JSON.stringify(a, null, 2) ?? String(a)
-            )
-            .join(" ");
-        outputLines.push(line);
+        separate();
+        writeValues(capture, args);
     };
 
     console.log = captureLog;
@@ -600,8 +613,8 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
         // 构造参数列表：固定参数 + 平台 API + 动态 Skill 参数
         // ctx 保留为纯用户 state bag（LLM 可跨 turn 存取任意属性）
         const sh = installShell();
-        const fixedArgNames = ["ctx", "runtime", "scene", "skills", "fs", "mcp", "cron", "todo", "vision", "memory", "privacy", "emergency", "dispatch", "shell", "telegram", "discord", "onebot", "qq", "feishu"];
-        const fixedArgValues = [ctx, rt, scene, sk, filesystem, mcpBridge, tracker.wrap(cronModule as unknown as Record<string, unknown>), tracker.wrap(todoModule as unknown as Record<string, unknown>), tracker.wrap(visionModule as unknown as Record<string, unknown>), tracker.wrap(memoryModule as unknown as Record<string, unknown>), tracker.wrap(privacyModule as unknown as Record<string, unknown>), tracker.wrap(emergencyModule as unknown as Record<string, unknown>), tracker.wrap(dispatchModule as unknown as Record<string, unknown>), sh, tg, dc, ob, ob, fh];
+        const fixedArgNames = ["ctx", "runtime", "scene", "skills", "fs", "mcp", "cron", "todo", "vision", "memory", "privacy", "emergency", "dispatch", "shell", "outputs", "telegram", "discord", "onebot", "qq", "feishu"];
+        const fixedArgValues = [ctx, rt, scene, sk, filesystem, mcpBridge, tracker.wrap(cronModule as unknown as Record<string, unknown>), tracker.wrap(todoModule as unknown as Record<string, unknown>), tracker.wrap(visionModule as unknown as Record<string, unknown>), tracker.wrap(memoryModule as unknown as Record<string, unknown>), tracker.wrap(privacyModule as unknown as Record<string, unknown>), tracker.wrap(emergencyModule as unknown as Record<string, unknown>), tracker.wrap(dispatchModule as unknown as Record<string, unknown>), sh, outputs.api(() => activeExecGuard === execGuardId), tg, dc, ob, ob, fh];
         const allArgNames = [...fixedArgNames, ...skillArgNames];
         const allArgValues = [...fixedArgValues, ...skillArgValues];
 
@@ -664,7 +677,7 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
         const notebookWarning = activeNotebookScope ? enforceNotebookScopeLimit(activeNotebookScope) : null;
         if (notebookWarning) outputLines.push(notebookWarning);
 
-        const output = outputLines.join("\n");
+        const output = capture.finish();
         recordExecutionOutput(output, false);
         sendToHost({
             type: "result",
@@ -684,18 +697,21 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
                 ? `${err.name}: ${err.message}\n${err.stack ?? ""}`
                 : String(err);
 
+        // Control flow cannot depend on whether a long error survived projection.
+        const interrupted = parseSendInterruptedPayload(errorMsg);
         outputLines.push(errorMsg);
 
         const notebookWarning = activeNotebookScope ? enforceNotebookScopeLimit(activeNotebookScope) : null;
         if (notebookWarning) outputLines.push(notebookWarning);
 
-        const output = outputLines.join("\n");
+        const output = capture.finish();
         recordExecutionOutput(output, true);
         sendToHost({
             type: "result",
             id,
             output,
             error: true,
+            ...(interrupted ? { interruptedSend: { method: interrupted.method, chatId: interrupted.chatId } } : {}),
             ...(executionControl.extendSteps > 0 ? { extendSteps: executionControl.extendSteps } : {}),
             ...(executionControl.timeoutMs != null ? { timeoutMs: executionControl.timeoutMs } : {}),
         });

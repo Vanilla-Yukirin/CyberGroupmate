@@ -8,6 +8,7 @@
  * 4. 持久化 session digest / global state
  */
 
+import { compactOutput } from "../core/tool-output.js";
 import { CallbackQueue } from "../subagent/callback-queue.js";
 import { SubagentManager } from "../subagent/subagent-manager.js";
 import { GlobalState } from "./global-state.js";
@@ -886,9 +887,9 @@ function formatDispatchSourceNotificationPrompt(
     callback: SubagentCallback,
 ): string {
     const sentMessages = callback.sentMessages?.length
-        ? callback.sentMessages.map((msg) => `- ${msg.messageId ? `[${msg.messageId}] ` : ""}${msg.text}`).join("\n")
+        ? callback.sentMessages.map((msg) => `- ${msg.messageId ? `[${msg.messageId}] ` : ""}${compactOutput(msg.text)}`).join("\n")
         : "- (目标 Subagent 没有发送公开消息)";
-    const error = callback.error ? `\nerror: ${callback.error}` : "";
+    const error = callback.error ? `\nerror: ${compactOutput(callback.error)}` : "";
     return [
         "[Dispatch Result Notification]",
         "这是内部通知：你之前派发给其他 Subagent 的任务已经返回结果。",
@@ -900,7 +901,7 @@ function formatDispatchSourceNotificationPrompt(
         `originalDirection: ${task.contentDirection}`,
         "",
         "targetSummary:",
-        callback.summary,
+        compactOutput(callback.summary),
         error,
         "",
         "targetSentMessages:",
@@ -918,9 +919,9 @@ function formatHarnessDispatchCallbackContent(
     callback: SubagentCallback,
 ): string {
     const sentMessages = callback.sentMessages?.length
-        ? callback.sentMessages.map((msg) => `- ${msg.messageId ? `[${msg.messageId}] ` : ""}${msg.text}`).join("\n")
+        ? callback.sentMessages.map((msg) => `- ${msg.messageId ? `[${msg.messageId}] ` : ""}${compactOutput(msg.text)}`).join("\n")
         : "- (目标 Subagent 没有发送公开消息)";
-    const error = callback.error ? `\nerror: ${callback.error}` : "";
+    const error = callback.error ? `\nerror: ${compactOutput(callback.error)}` : "";
     return [
         "[Harness Dispatch Result]",
         `sourceActor: ${task.sourceChatId ?? "harness"}`,
@@ -931,7 +932,7 @@ function formatHarnessDispatchCallbackContent(
         `originalDirection: ${task.contentDirection}`,
         "",
         "targetSummary:",
-        callback.summary,
+        compactOutput(callback.summary),
         error,
         "",
         "targetSentMessages:",

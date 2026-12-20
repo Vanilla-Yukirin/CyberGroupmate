@@ -1,3 +1,4 @@
+import { compactOutput } from "../../core/tool-output.js";
 import type { SectionProvider, DiffResult, ResolveContext } from "../types.js";
 import type {
     ActiveUserProfile,
@@ -487,7 +488,7 @@ export const metaTodosProvider: SectionProvider<MetaTodosData> = {
 function formatSentMessages(messages: NonNullable<SubagentCallback["sentMessages"]>): string {
     return messages.map(message => {
         const tags = formatMessageThreadTags(message);
-        return `[messageId=${message.messageId ?? "unknown"}]${tags ? ` ${tags}` : ""} "${message.text}"`;
+        return `[messageId=${message.messageId ?? "unknown"}]${tags ? ` ${tags}` : ""} "${compactOutput(message.text)}"`;
     }).join(" / ");
 }
 
@@ -514,7 +515,7 @@ export const metaCallbacksProvider: SectionProvider<MetaCallbacksData> = {
                 `- ${cb.chatId}: status=${cb.status}, taskId=${cb.taskId}`,
                 cb.endReason ? `  endReason=${cb.endReason}, turns=${cb.turns ?? "unknown"}, executedCodeBlocks=${cb.executedCodeBlocks ?? "unknown"}` : "",
                 cb.sentMessages !== undefined ? `  sentMessageCount=${cb.sentMessages.length}` : "",
-                cb.contentDirection ? `  contentDirection=${cb.contentDirection}` : "",
+                cb.contentDirection ? `  contentDirection=${compactOutput(cb.contentDirection)}` : "",
                 cb.sentMessages?.length
                     ? `  sentMessages=${formatSentMessages(cb.sentMessages)}`
                     : "",
@@ -522,7 +523,7 @@ export const metaCallbacksProvider: SectionProvider<MetaCallbacksData> = {
                     ? [
                         `  postTaskWindow=${cb.postTaskWindow?.durationMs ?? ""}ms, messages=${cb.postTaskMessages.length}, direct=${cb.postTaskWindow?.directMessageCount ?? 0}`,
                         ...cb.postTaskMessages.map((msg) =>
-                            `    - ${formatMessageLine({ id: msg.messageId, sender: msg.sender, text: msg.text, timestamp: msg.timestamp, threadId: msg.threadId, rootId: msg.rootId, replyTo: msg.replyToMessageId ? `msg#${msg.replyToMessageId}` : undefined, replyToMsgId: msg.replyToMessageId })}${msg.isDirectAttention ? ` [direct=${msg.directReason ?? "unknown"}]` : ""}`
+                            `    - ${formatMessageLine({ id: msg.messageId, sender: msg.sender, text: compactOutput(msg.text), timestamp: msg.timestamp, threadId: msg.threadId, rootId: msg.rootId, replyTo: msg.replyToMessageId ? `msg#${msg.replyToMessageId}` : undefined, replyToMsgId: msg.replyToMessageId })}${msg.isDirectAttention ? ` [direct=${msg.directReason ?? "unknown"}]` : ""}`
                         ),
                     ].join("\n")
                     : "",
@@ -534,14 +535,14 @@ export const metaCallbacksProvider: SectionProvider<MetaCallbacksData> = {
                             follow.sentMessages?.length
                                 ? `      sentMessages=${formatSentMessages(follow.sentMessages)}`
                                 : "",
-                            follow.error ? `      error=${follow.error}` : "",
-                            follow.summary ? `      thinkingTranscript=${follow.summary}` : "",
+                            follow.error ? `      error=${compactOutput(follow.error)}` : "",
+                            follow.summary ? `      thinkingTranscript=${compactOutput(follow.summary)}` : "",
                         ].filter(Boolean).join("\n")),
                     ].join("\n")
                     : "",
-                cb.error ? `  error=${cb.error}` : "",
+                cb.error ? `  error=${compactOutput(cb.error)}` : "",
                 typeof cb.durationMs === "number" ? `  durationMs=${cb.durationMs}` : "",
-                cb.summary ? `  thinkingTranscript=${cb.summary}` : "",
+                cb.summary ? `  thinkingTranscript=${compactOutput(cb.summary)}` : "",
             ].filter(Boolean).join("\n")),
         ].join("\n");
     },

@@ -13,6 +13,7 @@
  * - Orchestrator (main.ts) 在处理事件时调用 runCodeActSession
  */
 
+import { compactOutput, ToolOutputs, TURN_BUDGET } from "../core/tool-output.js";
 import { Sandbox, ExecutionResult } from "./sandbox.js";
 import type { NotificationCenter } from "../event/notification-center.js";
 import {
@@ -197,8 +198,6 @@ function formatSentMessageText(
 /** 默认最大交互轮次 */
 const DEFAULT_MAX_TURNS = 30;
 
-/** 代码执行输出最大字符数 */
-const MAX_OUTPUT_CHARS = 32768;
 
 /** LLM 推理中收到新消息后稍等片刻，合并连续 direct attention */
 const LLM_PENDING_ABORT_DEBOUNCE_MS = 2000;
@@ -510,14 +509,20 @@ export async function runCodeActSession(
     contextManifest?: ContextManifest,
 ): Promise<SessionResult> {
     const sessionId = ulid();
+    const outputs = sandbox.outputsFor?.(sessionId) ?? new ToolOutputs(sessionId);
     const turns: SessionTurn[] = [];
     let toolFormatErrors = 0;
     let effectiveMaxTurns = maxTurns;
     let effectiveExecuteTimeout = executeTimeout;
 
-    messages = messages.map((message) => typeof message.content === "string"
-        ? { ...message, content: sanitizePromptTimestamps(message.content) }
-        : message);
+    messages = messages.map((message) => {
+        if (typeof message.content !== "string") return message;
+        const previousOutput = message.role === "user" && /^\[(?:Execution Output|⚠ Execution Error|⚠ Sandbox Error)\]/.test(message.content);
+        const content = previousOutput
+            ? compactOutput(message.content).replace(/out_[0-9a-f]{32}/g, "[expired]")
+            : message.content;
+        return { ...message, content: sanitizePromptTimestamps(content) };
+    });
 
     // 清理可能残留的控制指令（避免上一个 session 泄漏）
     sandbox.consumeExecutionControl();
@@ -864,7 +869,7 @@ export async function runCodeActSession(
             } else if (remaining === 1) {
                 turnStatus += `\n[⚠ 仅剩 1 轮，请尽快完成操作]`;
             }
-            textOnlyObs += `\n\n${turnStatus}`;
+            textOnlyObs = outputs.preview(textOnlyObs + `\n\n${turnStatus}`, TURN_BUDGET);
 
             emitProgress({
                 turn: turnNum,
@@ -886,7 +891,7 @@ export async function runCodeActSession(
         const outputParts: string[] = [];
         let executionHadRuntimeError = false;
         const runtimeErrorCodeParts: string[] = [];
-        let interruptedSendPayload: InterruptedSendPayload | null = null;
+        let interruptedSendPayload: Pick<InterruptedSendPayload, "method" | "chatId"> | null = null;
 
         for (let codeIndex = 0; codeIndex < finalCodeBlocks.length; codeIndex++) {
             const block = finalCodeBlocks[codeIndex];
@@ -895,9 +900,10 @@ export async function runCodeActSession(
             let errorOccurred = false;
 
             try {
-                const result = block.lang === "bash"
-                    ? await sandbox.executeShell(block.code, effectiveExecuteTimeout)
+                const execution = block.lang === "bash"
+                    ? await sandbox.executeShell(block.code, effectiveExecuteTimeout, sessionId)
                     : await sandbox.execute(block.code, effectiveExecuteTimeout, { scopeId: sessionId });
+                const result = { ...execution, output: outputs.preview(execution.output) };
                 turn.executionResults.push(result);
 
                 // Debug: 输出执行结果
@@ -907,7 +913,7 @@ export async function runCodeActSession(
                 });
 
                 if (result.error) {
-                    const payload = parseSendInterruptedPayload(result.output);
+                    const payload = execution.interruptedSend ?? parseSendInterruptedPayload(execution.output);
                     if (payload) {
                         interruptedSendPayload = payload;
                         break;
@@ -915,11 +921,10 @@ export async function runCodeActSession(
                 }
 
                 if (result.output) {
-                    const truncated = truncateOutput(result.output);
                     const prefix = result.error
                         ? "[⚠ Execution Error]"
                         : "[Execution Output]";
-                    outputParts.push(`${prefix}\n${truncated}`);
+                    outputParts.push(`${prefix}\n${result.output}`);
                 } else if (result.error) {
                     outputParts.push("[⚠ Execution completed with error, no output]");
                 } else {
@@ -932,8 +937,7 @@ export async function runCodeActSession(
                     runtimeErrorCodeParts.push(block.code);
                 }
             } catch (err: unknown) {
-                const errorMsg =
-                    err instanceof Error ? err.message : String(err);
+                const errorMsg = outputs.preview(err instanceof Error ? err.message : String(err));
                 turn.executionResults.push({
                     output: errorMsg,
                     error: true,
@@ -976,10 +980,10 @@ export async function runCodeActSession(
                 sentConfirmation = sentMessageCollector.formatAsObservation(turnSent, turnDupWarnings);
             }
             const pending = await pendingMessagesDrain?.();
-            const observation = sanitizePromptTimestamps(
+            const observation = outputs.preview(sanitizePromptTimestamps(
                 buildInterruptedSendObservation(sentConfirmation, interruptedSentCount, pending?.content),
                 "timestamp",
-            );
+            ), TURN_BUDGET);
             log.info(`Turn ${turnNum}: 发送被新消息打断，已注入 observation`, {
                 method: interruptedSendPayload.method,
                 chatId: interruptedSendPayload.chatId,
@@ -1067,7 +1071,7 @@ export async function runCodeActSession(
             turnStatus += `\n[⚠ 仅剩 1 轮，请尽快完成操作]`;
         }
         observation = observation ? `${observation}\n\n${turnStatus}` : turnStatus;
-        observation = sanitizePromptTimestamps(observation, "timestamp");
+        observation = outputs.preview(sanitizePromptTimestamps(observation, "timestamp"), TURN_BUDGET);
 
         // 发射 observation 进度事件
         emitProgress({
@@ -1151,17 +1155,6 @@ export async function runCodeActSession(
             });
         }
     }
-}
-
-/**
- * 截断执行输出到最大字符数
- */
-function truncateOutput(output: string): string {
-    if (output.length <= MAX_OUTPUT_CHARS) return output;
-    return (
-        output.slice(0, MAX_OUTPUT_CHARS) +
-        `\n...[truncated, ${output.length - MAX_OUTPUT_CHARS} chars omitted]`
-    );
 }
 
 function isCodeExecutionTimeoutError(message: string): boolean {
