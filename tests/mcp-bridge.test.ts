@@ -243,6 +243,13 @@ describe("mcp-bridge Streamable HTTP", () => {
 
             if (msg.method === "tools/call") {
                 const toolArgs = (msg.params as { arguments?: { value?: unknown } } | undefined)?.arguments;
+                if (toolArgs?.value === "chunked-large") {
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    const chunk = " ".repeat(1024 * 1024);
+                    for (let i = 0; i < 16; i++) res.write(chunk);
+                    res.end("{}");
+                    return;
+                }
                 writeJson(res, {
                     jsonrpc: "2.0",
                     id: msg.id,
@@ -293,10 +300,11 @@ describe("mcp-bridge Streamable HTTP", () => {
             const result = await mcpBridge.call("remote-http", "echo", { value: "hello http" });
             assert.equal(result, "hello http");
 
+            await assert.rejects(mcpBridge.call("remote-http", "echo", { value: "chunked-large" }), /mcp.size/);
             await mcpBridge.disconnect("remote-http");
             assert.equal(mcpBridge.list().length, 0);
 
-            assert.deepEqual(seenSessionHeaders, ["sess-123", "sess-123", "sess-123", "sess-123"]);
+            assert.deepEqual(seenSessionHeaders, Array(5).fill("sess-123"));
             assert.ok(seenAuthHeaders.every((header) => header === "Bearer test-token"));
             assert.equal(deleteCalled, true);
         } finally {

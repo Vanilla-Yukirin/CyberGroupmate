@@ -11,6 +11,7 @@
  * 参考设计：subagent.md §3.2, subtask.md S3.2
  */
 
+import { toolHistory, type ToolHistory } from "../core/llm/types.js";
 import type {
     ActiveUserProfile,
     CodeActReplyTask,
@@ -401,7 +402,7 @@ const DEFAULT_EXECUTOR_CONFIG: CodeActExecutorConfig = {
 };
 
 /** 简化的 ChatMessage 用于 session 持久化 */
-export interface SessionMessage {
+export interface SessionMessage extends ToolHistory {
     role: "system" | "user" | "assistant";
     content: string;
     timestamp: string;
@@ -659,6 +660,7 @@ export class CodeActExecutor {
                     : msg.content,
             ),
             ...(msg.scope ? { scope: msg.scope } : {}),
+            ...toolHistory(msg),
             ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
             ...(index === this.session.length - 1 ? { cacheBreakpoint: true } : {}),
         }));
@@ -789,6 +791,7 @@ export class CodeActExecutor {
             const chatMessages: ChatMessage[] = this.session.map(m => ({
                 role: m.role,
                 content: m.content,
+                ...toolHistory(m),
                 ...(m.reasoning ? { reasoning: m.reasoning } : {}),
             }));
             return shouldCompact(chatMessages, undefined, resolveComponentProfiles("session")[0]);
@@ -808,6 +811,7 @@ export class CodeActExecutor {
             role: m.role,
             content: m.content,
             ...(m.scope ? { scope: m.scope } : {}),
+            ...toolHistory(m),
             ...(m.reasoning ? { reasoning: m.reasoning } : {}),
         }));
         const trimmed = contextManagerForceTrim(chatMessages, undefined, {
@@ -829,6 +833,7 @@ export class CodeActExecutor {
         const timestamp = new Date().toISOString();
         this.session = trimmed.messages.map(m => ({
             role: m.role as SessionMessage["role"],
+            ...toolHistory(m),
             content: m.content,
             ...(m.scope ? { scope: m.scope } : {}),
             timestamp,
@@ -1139,6 +1144,7 @@ export class CodeActExecutor {
                 role: msg.role as "system" | "user" | "assistant",
                 content: sanitizePromptTimestamps(msg.content),
                 ...(msg.scope ? { scope: msg.scope } : {}),
+                ...toolHistory(msg),
                 ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
                 timestamp: new Date().toISOString(),
             });
@@ -1182,7 +1188,7 @@ export class CodeActExecutor {
             endReason: sessionResult.endReason,
             turns: sessionResult.turns.length,
             executedCodeBlocks,
-            summary: `${outcomeSummary}\n${thinkingTranscript}`,
+            summary: [outcomeSummary, thinkingTranscript, sessionResult.error].filter(Boolean).join("\n"),
             replyContent: sessionResult.turns
                 .filter((t: any) => t.role === "assistant" && t.content)
                 .map((t: any) => t.content)
@@ -1977,6 +1983,7 @@ export class CodeActExecutor {
             role: m.role,
             content: m.content,
             ...(m.scope ? { scope: m.scope } : {}),
+            ...toolHistory(m),
             ...(m.reasoning ? { reasoning: m.reasoning } : {}),
         }));
         if (!shouldCompact(chatMessages, undefined, targetSessionConfig, overheadTokens)) {
@@ -2004,6 +2011,7 @@ export class CodeActExecutor {
                 role: m.role as SessionMessage["role"],
                 content: m.content,
                 ...(m.scope ? { scope: m.scope } : {}),
+                ...toolHistory(m),
                 ...(m.reasoning ? { reasoning: m.reasoning } : {}),
                 timestamp: new Date().toISOString(),
             }));

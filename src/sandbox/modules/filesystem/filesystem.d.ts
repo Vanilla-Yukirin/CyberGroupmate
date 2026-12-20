@@ -3,6 +3,7 @@
  * 
  * 所有路径操作限定在 workspace/ 目录下。
  * 支持相对路径（相对于 workspace/）和绝对路径。
+ * 完整读写、替换和补丁限制 5 MiB，追加按最终大小计算。超限请用 readLines 分页或 bash 流式处理。
  */
 
 declare const fs: {

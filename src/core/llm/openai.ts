@@ -2,6 +2,7 @@
  * llm/openai.ts — OpenAI 兼容 API 调用
  */
 
+import { actionArguments, codeActTools, pairedAction, type ToolScope } from "./codeact-tools.js";
 import { Stream } from "openai/streaming";
 import type { LLMConfig } from "../config.js";
 import { reasoningOriginKey } from "./reasoning-origin.js";
@@ -20,6 +21,7 @@ export async function callOpenAI(
     prefill?: string,
     stop?: string[],
     signal?: AbortSignal,
+    nativeTools?: ToolScope,
 ): Promise<LLMResponse> {
     const url = `${config.baseUrl.replace(/\/$/, "")}/chat/completions`;
     const originKey = reasoningOriginKey(config, model);
@@ -33,11 +35,18 @@ export async function callOpenAI(
     }
 
     // 组装 API 消息列表（含可选 prefill）
-    const apiMessages = messages.map(m => {
+    const apiMessages: Record<string, unknown>[] = [];
+    for (const [i, m] of messages.entries()) {
+        const action = nativeTools && pairedAction(messages, i);
+        const result = nativeTools && pairedAction(messages, i - 1);
+        if (result) {
+            apiMessages.push({ role: "tool", tool_call_id: result.id, content: m.content });
+            if (!m.imageParts?.length) continue;
+        }
         // 有 imageParts 时组装为多模态 content parts
         if (m.imageParts && m.imageParts.length > 0 && m.role === "user") {
             const parts: Array<Record<string, unknown>> = [
-                { type: "text", text: m.content },
+                { type: "text", text: result ? "执行结果附件" : m.content },
             ];
             for (const img of m.imageParts) {
                 parts.push({
@@ -48,19 +57,22 @@ export async function callOpenAI(
                     },
                 });
             }
-            return { role: m.role, content: parts };
+            apiMessages.push({ role: m.role, content: parts });
+            continue;
         }
         // reasoning_content 虽然是明文、不像 Responses item id 那样会被判非法格式，
         // 但部分上游（如 DeepSeek）明确拒绝 input 里带该字段，同样按 profile 隔离。
-        if (m.role === "assistant" && m.reasoning?.provider === "openai_chat" && m.reasoning.originKey === originKey) {
-            return {
-                role: m.role,
-                content: m.content,
-                reasoning_content: m.reasoning.content,
-            };
-        }
-        return { role: m.role, content: m.content };
-    });
+        const reasoning = m.role === "assistant" && m.reasoning?.provider === "openai_chat"
+            && m.reasoning.originKey === originKey ? { reasoning_content: m.reasoning.content } : {};
+        if (action) {
+            apiMessages.push({
+                role: "assistant", content: null, ...reasoning,
+                tool_calls: [{ id: action.id, type: "function", function: {
+                    name: action.name, arguments: actionArguments(action, m.content),
+                } }],
+            });
+        } else apiMessages.push({ role: m.role, content: m.content, ...reasoning });
+    }
 
     // Prefill: 追加 assistant 消息作为生成起点
     if (prefill) {
@@ -81,6 +93,12 @@ export async function callOpenAI(
             ...(thinkingLevel && thinkingLevel !== "none" ? { reasoning_effort: thinkingLevel } : {}),
             ...(stop && stop.length > 0 ? { stop } : {}),
             ...(config.extraBody ?? {}),
+            ...(nativeTools ? {
+                stop: undefined,
+                tools: codeActTools(nativeTools).map(({ type, ...fn }) => ({ type, function: fn })),
+                parallel_tool_calls: false,
+                tool_choice: "required",
+            } : {}),
             // 请求模式决定解析方式，不能被 extra_body.stream 覆盖。
             stream: streaming,
             ...(streaming ? {
@@ -104,12 +122,19 @@ export async function callOpenAI(
     const responseMessage = data.choices?.[0]?.message;
     const content = responseMessage?.content ?? "";
     const reasoningContent = responseMessage?.reasoning_content ?? responseMessage?.reasoning;
-    if (!content) {
+    const toolCalls = nativeTools && responseMessage?.tool_calls?.map(call => ({
+        id: call.id, name: call.function.name, arguments: call.function.arguments,
+    }));
+    if (toolCalls?.length && data.choices?.[0]?.finish_reason !== "tool_calls") {
+        throw new Error("Incomplete Chat Completions tool call");
+    }
+    if (!content && !toolCalls?.length) {
         throw new Error(`LLM returned empty response (0 chars) from model ${model}`);
     }
 
     return {
         content,
+        ...(toolCalls?.length ? { toolCalls } : {}),
         reasoning: reasoningContent
             ? {
                 provider: "openai_chat",
@@ -130,10 +155,14 @@ export async function callOpenAI(
     };
 }
 
+type FunctionCall = { id: string; function: { name: string; arguments: string } };
+
 type ChatCompletionResult = {
     choices: Array<{
+        finish_reason?: string;
         message: {
-            content: string;
+            content: string | null;
+            tool_calls?: FunctionCall[];
             reasoning_content?: string;
             reasoning?: string;
         };
@@ -154,7 +183,9 @@ type ChatCompletionResult = {
 type ChatCompletionChunk = {
     choices?: Array<{
         index: number;
-        delta?: { content?: string | null; reasoning_content?: string; reasoning?: string };
+        delta?: {
+            tool_calls?: { index: number; id?: string; function?: Partial<FunctionCall["function"]> }[];
+            content?: string | null; reasoning_content?: string; reasoning?: string };
         finish_reason?: string | null;
     }>;
     usage?: ChatCompletionResult["usage"];
@@ -171,7 +202,8 @@ async function collectChatCompletionFromStream(
     const reasoningContent: string[] = [];
     const reasoning: string[] = [];
     let usage: ChatCompletionResult["usage"];
-    let finished = false;
+    let finished: string | undefined;
+    const calls = new Map<number, FunctionCall>();
     const stream = Stream.fromSSEResponse<ChatCompletionChunk>(response, controller);
     for await (const chunk of stream) {
         // include_usage 的最后一帧可以只有 usage，没有 choices。
@@ -184,13 +216,22 @@ async function collectChatCompletionFromStream(
         if (choice.delta?.content) content.push(choice.delta.content);
         if (choice.delta?.reasoning_content) reasoningContent.push(choice.delta.reasoning_content);
         if (choice.delta?.reasoning) reasoning.push(choice.delta.reasoning);
-        if (choice.finish_reason) finished = true;
+        for (const delta of choice.delta?.tool_calls ?? []) {
+            if (!Number.isSafeInteger(delta.index)) throw new Error("Missing streamed tool call index");
+            const call = calls.get(delta.index) ?? { id: "", function: { name: "", arguments: "" } };
+            if (delta.id) call.id = delta.id;
+            call.function.name += delta.function?.name ?? "";
+            call.function.arguments += delta.function?.arguments ?? "";
+            calls.set(delta.index, call);
+        }
+        if (choice.finish_reason) finished = choice.finish_reason;
     }
     // SDK 会吞掉 AbortError；不能把取消前累积的半截输出作为成功响应返回。
     signal.throwIfAborted();
     if (!finished) throw new Error(`OpenAI stream ended before completion from model ${model}`);
     return {
-        choices: [{ message: {
+        choices: [{ finish_reason: finished, message: {
+            tool_calls: [...calls.values()],
             content: content.join(""),
             ...(reasoningContent.length ? { reasoning_content: reasoningContent.join("") } : {}),
             ...(reasoning.length ? { reasoning: reasoning.join("") } : {}),

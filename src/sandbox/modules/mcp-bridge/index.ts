@@ -457,12 +457,27 @@ function resolveHttpUrl(conn: McpConnection): string {
     return interpolateEnv(conn.config.url!);
 }
 
+// Count decoded bytes even for chunked/SSE responses without Content-Length.
+const MAX_HTTP_BYTES = 16 * 1024 * 1024;
+
 async function postHttpMessage(conn: McpConnection, payload: JsonRpcMessage, options?: { skipSessionId?: boolean }): Promise<Response> {
-    return fetch(resolveHttpUrl(conn), {
+    const response = await fetch(resolveHttpUrl(conn), {
         method: "POST",
         headers: buildHttpHeaders(conn, { skipSessionId: options?.skipSessionId }),
         body: JSON.stringify(payload),
     });
+    if (!response.body) return response;
+    let received = 0;
+    const bounded = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+            received += chunk.byteLength;
+            if (received > MAX_HTTP_BYTES) {
+                throw new Error("[mcp.size] HTTP 响应超过 16 MiB。请缩小结果或请求文件链接。操作可能已执行，请先核实，勿直接重试。");
+            }
+            controller.enqueue(chunk);
+        },
+    }));
+    return new Response(bounded, response);
 }
 
 async function sendJsonRpcHttpRequest(
@@ -484,6 +499,7 @@ async function sendJsonRpcHttpRequest(
     );
 
     if (response.status === 404 && conn.sessionId && options?.skipSessionId !== true && options?.retryOnSessionReset !== false) {
+        await response.body?.cancel();
         conn.sessionId = undefined;
         await initializeHttpConnection(conn);
         return sendJsonRpcHttpRequest(conn, method, params, { retryOnSessionReset: false });
@@ -513,6 +529,7 @@ async function sendJsonRpcHttpNotification(
     );
 
     if (response.status === 404 && conn.sessionId && options?.skipSessionId !== true && options?.retryOnSessionReset !== false) {
+        await response.body?.cancel();
         conn.sessionId = undefined;
         await initializeHttpConnection(conn);
         await sendJsonRpcHttpNotification(conn, method, params, { retryOnSessionReset: false });
@@ -523,7 +540,7 @@ async function sendJsonRpcHttpNotification(
     if (!response.ok) {
         throw await buildHttpError(response);
     }
-    await response.text().catch(() => {});
+    await response.body?.cancel();
 }
 
 async function initializeHttpConnection(conn: McpConnection): Promise<void> {
@@ -543,6 +560,7 @@ async function closeHttpConnection(conn: McpConnection): Promise<void> {
     try {
         const response = await fetch(resolveHttpUrl(conn), {
             method: "DELETE",
+            signal: AbortSignal.timeout(5000),
             headers: buildHttpHeaders(conn, { includeContentType: false, accept: "application/json" }),
         });
         if (!response.ok && response.status !== 404 && response.status !== 405) {

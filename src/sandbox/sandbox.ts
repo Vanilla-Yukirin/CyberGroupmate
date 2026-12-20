@@ -9,6 +9,7 @@
  * - Worker → Host: result, notify, input_request, print, host_call
  */
 
+import { sandboxProcess, exitHint, scopeEnabled } from "./process-limits.js";
 import { ExecutionBudget } from "./execution-budget.js";
 import { oneBotSentEvent, type OneBotReceipt } from "./onebot-receipt.js";
 import type { InterruptedSendPayload } from "./send-interrupt.js";
@@ -134,6 +135,7 @@ interface HostCallHandler {
 interface PtyTab {
     id: string;
     process: pty.IPty;
+    cleanup: () => void;
     state: "idle" | "busy";
     scrollback: string[];
     /** scrollback[0] 对应的绝对行号（被裁剪的行数累计），用于稳定游标 */
@@ -342,7 +344,9 @@ export class Sandbox extends EventEmitter {
         if (!existsSync(workspaceDir)) {
             mkdirSync(workspaceDir, { recursive: true });
         }
-        this.child = cpSpawn(process.execPath, [tsxCliPath, workerPath], {
+        const worker = sandboxProcess("worker", process.execPath,
+            scopeEnabled() ? ["--import", "tsx", workerPath] : [tsxCliPath, workerPath]);
+        this.child = cpSpawn(worker.file, worker.args, {
             stdio: ["pipe", "pipe", "pipe"],
             cwd: workspaceDir,
             env: { ...this.buildWorkerEnv(), SANDBOX_OUTPUT_NAMESPACE: this.outputNamespace },
@@ -360,6 +364,8 @@ export class Sandbox extends EventEmitter {
         });
 
         this.child.on("exit", (code, signal) => {
+            worker.cleanup();
+            for (const tab of this.ptyTabs.values()) tab.cleanup();
             const isExpected = signal === "SIGTERM" || signal === "SIGKILL" || code === 0;
             const logFn = isExpected ? log.debug.bind(log) : log.warn.bind(log);
             logFn("Worker process exited", { code, signal, pendingRequests: this.pendingRequests.size });
@@ -367,7 +373,7 @@ export class Sandbox extends EventEmitter {
             for (const [id, req] of this.pendingRequests) {
                 req.reject(
                     new Error(
-                        `Sandbox worker exited (code=${code}, signal=${signal}) while request ${id} was pending`
+                        `Sandbox worker exited (code=${code}, signal=${signal}) while request ${id} was pending.${exitHint(worker.limits)}`
                     )
                 );
                 req.budget?.cancel();
@@ -419,7 +425,12 @@ export class Sandbox extends EventEmitter {
         });
 
         // ─── 启动 PTY shell ───
-        await this.startPty();
+        try {
+            await this.startPty();
+        } catch (err) {
+            await this.stop();
+            throw err;
+        }
     }
 
     /**
@@ -497,7 +508,8 @@ export class Sandbox extends EventEmitter {
             throw new Error(`终端 Tab 数量已达上限 (${Sandbox.MAX_TABS})。请先 shell.kill() 不需要的 Tab。`);
         }
 
-        const proc = pty.spawn("/bin/bash", ["--rcfile", this.bashrcPath], {
+        const shell = sandboxProcess("shell", "/bin/bash", ["--rcfile", this.bashrcPath]);
+        const proc = pty.spawn(shell.file, shell.args, {
             name: "dumb",
             cols: 200,
             rows: 50,
@@ -508,6 +520,7 @@ export class Sandbox extends EventEmitter {
         const tab: PtyTab = {
             id: tabId,
             process: proc,
+            cleanup: shell.cleanup,
             state: "idle",
             scrollback: [],
             scrollbackBase: 0,
@@ -524,10 +537,11 @@ export class Sandbox extends EventEmitter {
         });
 
         proc.onExit(({ exitCode, signal }) => {
+            tab.cleanup();
             log.warn("PTY tab exited", { chatId: this.chatId, tabId, exitCode, signal });
             if (tab.pendingRequest) {
                 tab.pendingRequest.reject(
-                    new Error(`PTY exited (code=${exitCode}, signal=${signal})`)
+                    new Error(`PTY exited (code=${exitCode}, signal=${signal}).${exitHint(shell.limits)}`)
                 );
                 if (tab.pendingRequest.timer) clearTimeout(tab.pendingRequest.timer);
                 tab.pendingRequest = null;
@@ -538,27 +552,30 @@ export class Sandbox extends EventEmitter {
             }
             tab.capture?.discard();
             tab.state = "idle";
-            this.ptyTabs.delete(tabId);
+            if (this.ptyTabs.get(tab.id) === tab) this.ptyTabs.delete(tab.id);
         });
 
         this.ptyTabs.set(tabId, tab);
 
-        // 等待 shell 初始化完成
-        await new Promise<void>((resolve) => {
-            const sentinel = `__SANDBOX_DONE___pty_ready____`;
+        // PTYs echo input before bash starts. Split the token so only executed output matches.
+        await new Promise<void>((resolve, reject) => {
+            const sentinel = "__SANDBOX_DONE___pty_ready____";
             let buf = "";
-            const disposable = proc.onData((data: string) => {
-                buf += data;
+            const disposable = proc.onData(data => {
+                buf = (buf + data).slice(-1024);
                 if (buf.includes(sentinel)) {
                     disposable.dispose();
+                    clearTimeout(timer);
                     resolve();
                 }
             });
-            proc.write(`echo '${sentinel}'\n`);
-            setTimeout(() => {
+            const timer = setTimeout(() => {
                 disposable.dispose();
-                resolve();
+                if (this.ptyTabs.get(tabId) === tab) this.ptyTabs.delete(tabId);
+                try { proc.kill(); } catch { /* already exited */ }
+                reject(new Error("PTY startup failed. Check the sandbox resource manager."));
             }, 3000);
+            proc.write("echo '__SANDBOX_DONE___''pty_ready____'\n");
         });
 
         log.info("PTY tab created", { chatId: this.chatId, tabId });
@@ -691,7 +708,7 @@ export class Sandbox extends EventEmitter {
         return new Promise<ExecutionResult>((resolve, reject) => {
             const budget = new ExecutionBudget(timeout, () => {
                 this.pendingRequests.delete(id);
-                const error = new Error(`Code execution timed out after ${timeout}ms`);
+                const error = new Error(`Code execution timed out after ${timeout}ms. 执行已中断。请拆分任务、缩小读取范围，核对回执后再决定下一步，勿重复发送。`);
                 log.warn("execute: timeout, stopping sandbox worker", {
                     chatId: this.chatId,
                     requestId: id,
@@ -782,7 +799,7 @@ export class Sandbox extends EventEmitter {
                 tab!.lastSentinelId = id;
                 resolve({
                     output: (partialOutput ? partialOutput + "\n" : "") +
-                        `[⚠ Command timed out after ${timeout}ms]\n[cwd: ${this.shellCwd}]`,
+                        `[⚠ Command timed out after ${timeout}ms. 命令可能仍在运行。先检查 shell 状态，勿重复执行。]\n[cwd: ${this.shellCwd}]`,
                     error: true,
                 });
             }, timeout);
@@ -1081,13 +1098,10 @@ export class Sandbox extends EventEmitter {
                 this.stopping = false;
                 resolve();
             });
-            this.child!.kill("SIGTERM");
-
-            setTimeout(() => {
-                if (this.child) {
-                    this.child.kill("SIGKILL");
-                }
-            }, 3000);
+            const child = this.child!;
+            child.kill("SIGTERM");
+            const kill = setTimeout(() => child.kill("SIGKILL"), 3000);
+            child.once("exit", () => clearTimeout(kill));
         });
     }
 

@@ -13,6 +13,7 @@
  * - Orchestrator (main.ts) 在处理事件时调用 runCodeActSession
  */
 
+import { parseAction } from "../core/llm/codeact-tools.js";
 import { compactOutput, ToolOutputs, TURN_BUDGET } from "../core/tool-output.js";
 import { Sandbox, ExecutionResult } from "./sandbox.js";
 import type { NotificationCenter } from "../event/notification-center.js";
@@ -536,6 +537,8 @@ export async function runCodeActSession(
     const prefixOverheadTokens = estimateMessagesTokens(messages);
     const primaryLlmConfig = Array.isArray(llmConfig) ? llmConfig[0] : llmConfig;
 
+    const native = primaryLlmConfig.nativeCodeAct === true;
+
     /** 发射进度事件的辅助函数 */
     const emitProgress = (event: Omit<CodeActProgressEvent, "chatId" | "sessionId" | "timestamp">) => {
         if (!chatId) return;
@@ -589,7 +592,7 @@ export async function runCodeActSession(
             // A last-turn execution needs one observation-only completion pass.
             // This never extends the action budget and never executes model code.
             if (!turns.at(-1)?.executionResults.length) break;
-            messages.push({ role: "user", content: "[收尾专用轮：操作预算已用尽] 只依据已有执行结果，用纯文本 [SESSION_DIGEST] 写明实际完成、失败和未完成事项，再输出 <end_task>。本轮不能执行代码、调用工具、发消息或增加轮次。accepted 只表示平台受理，超时或未知结果不得当作未发送。不得补发或重复执行。" });
+            messages.push({ role: "user", content: native ? "操作预算用尽，只能调用 finish，报告已确认的结果和未完成事项。" : "[收尾专用轮：操作预算已用尽] 只依据已有执行结果，用纯文本 [SESSION_DIGEST] 写明实际完成、失败和未完成事项，再输出 <end_task>。本轮不能执行代码、调用工具、发消息或增加轮次。accepted 只表示平台受理，超时或未知结果不得当作未发送。不得补发或重复执行。" });
         }
         // ─── 层 2: turn 间消息注入 ───
         if (pendingMessagesDrain) {
@@ -669,8 +672,8 @@ export async function runCodeActSession(
                 timeoutMs: resolveComponentTimeout("session"),
                 // reply 路径：让实际选中的 profile 追加自己的 replyPrompt（fallback 时不会错用 profile[0] 的）。
                 applyReplyPrompt: true,
-                ...(prefill ? { prefill } : {}),
-                ...(stopSequences ? { stop: stopSequences } : {}),
+                ...(native ? { nativeTools: finalizationOnly ? "finish" as const : "session" as const }
+                    : { prefill, stop: stopSequences }),
                 ...(contextManifest ? { contextManifest } : {}),
                 ...(pendingAbortController ? { abortSignal: pendingAbortController.signal } : {}),
             });
@@ -716,44 +719,21 @@ export async function runCodeActSession(
             unsubscribePendingAbort?.();
         }
 
-        // Validate the whole output before first-code-block truncation. A mixed
-        // native/DSML response must not execute one action and hide the other.
-        const dsml = normalizeDsmlResponse(llmResponse.content, "session");
-        let rawAssistantText = dsml.response;
-        if (dsml.method) log.info("DSML action adapted to CodeAct", { sessionId, turn: turnNum, method: dsml.method });
-
-        // ─── 检测 <end_task> 显式终止标记 ───
-        let hasEndTurn = rawAssistantText.includes(END_TURN_MARKER);
-
-        // ─── 防御：代码块 + <end_task> 共存时，剥离 <end_task> ───
-        // 模型有时会急于在代码块后附加 <end_task>，但它还没看到执行结果。
-        // 此处强制忽略，让代码执行后照常回送 observation，模型在下一轮再决定是否结束。
-        const { codeBlocks: probeBlocks } = parseResponse(rawAssistantText);
-        if (hasEndTurn && probeBlocks.length > 0) {
-            log.info(`Turn ${turnNum}: 代码块与 <end_task> 共存，剥离 <end_task>（强制继续）`);
-            hasEndTurn = false;
-            // 从原文中移除 <end_task> 标记，避免存入 history 成为坏 few-shot 信号
-            rawAssistantText = rawAssistantText.replace(END_TURN_MARKER, "").trimEnd();
-        }
-
-        // ─── 截断：只保留第一个完整代码块及其前面的文本 ───
-        // 剥离 <end_task> 后，trimAfterFirstCodeBlock 不再补回 <end_task>
-        const assistantText = trimAfterFirstCodeBlock(rawAssistantText, hasEndTurn);
-        if (assistantText.length < rawAssistantText.length) {
-            log.info(`Turn ${turnNum}: 截断模型输出`, {
-                before: rawAssistantText.length,
-                after: assistantText.length,
-                discarded: rawAssistantText.length - assistantText.length,
-            });
-        }
+        const request = native ? parseAction(llmResponse, finalizationOnly ? "finish" : "session") : undefined;
+        const action = request?.action;
+        const { assistantText, thinking, codeBlocks, hasEndTurn, formatError, adapted } = request
+            ? nativeTurn(request)
+            : parseTextTurn(llmResponse.content, turnNum, sessionId);
         messages.push({
             role: "assistant",
             content: assistantText,
-            ...(!dsml.method && !dsml.error && llmResponse.reasoning ? { reasoning: llmResponse.reasoning } : {}),
+            ...(action ? { toolCall: action } : {}),
+            ...(!adapted && !formatError && llmResponse.reasoning ? { reasoning: llmResponse.reasoning } : {}),
         });
 
-        // ─── 解析 response ───
-        const { thinking, codeBlocks } = parseResponse(assistantText);
+        if (action?.name === "finish") {
+            messages.push({ role: "user", toolCallId: action.id, content: "摘要已记录。" });
+        }
 
         const turn: SessionTurn = {
             turn: turnNum,
@@ -764,8 +744,9 @@ export async function runCodeActSession(
             usage: llmResponse.usage,
         };
 
-        if (finalizationOnly && (codeBlocks.length > 0 || dsml.error || hasUnsupportedToolCall(thinking) || !hasEndTurn || !hasSessionDigest(thinking))) {
-            turn.formatError = "Finalization-only turn requires a plain digest and end marker; no code was executed";
+        if (finalizationOnly && (codeBlocks.length > 0 || formatError || !hasEndTurn || (!native && !hasSessionDigest(thinking)))) {
+            turn.formatError = native ? "收尾轮只允许 finish，未执行操作。"
+                : "Finalization-only turn requires a plain digest and end marker; no code was executed";
             turns.push(turn);
             messages.push({ role: "user", content: turn.formatError });
             break;
@@ -784,13 +765,13 @@ export async function runCodeActSession(
         });
 
         // 使用解析器已剥离可执行代码后的文本，代码里的字符串不是工具协议。
-        if (dsml.error || hasUnsupportedToolCall(thinking)) {
+        if (formatError) {
             toolFormatErrors++;
-            turn.formatError = dsml.error ?? "Unsupported tool-call or tool-result text; no code executed in this turn";
+            turn.formatError = formatError;
             turns.push(turn);
             // 保留 turn/LLM 日志中的原始输出；工作上下文不积累错误 assistant 示例或推理。
             messages[messages.length - 1] = { role: "assistant", content: TOOL_FORMAT_ERROR_HISTORY };
-            const observation = buildToolFormatObservation(toolFormatErrors) + (dsml.error ? `\n${dsml.error}` : "");
+            const observation = native ? formatError : buildToolFormatObservation(toolFormatErrors) + `\n${formatError}`;
             messages.push({ role: "user", content: observation });
             emitProgress({ turn: turnNum, phase: "observation", executionOutput: observation, isProcessing: true });
             log.warn("Unsupported CodeAct tool-call format", { sessionId, turn: turnNum, attempt: toolFormatErrors });
@@ -807,7 +788,7 @@ export async function runCodeActSession(
         // ─── <end_task> 且无代码块 → 直接结束 session ───
         if (hasEndTurn && codeBlocks.length === 0) {
             if (await injectPendingBeforeEnd(turnNum, turn, "")) continue;
-            if (!hasSessionDigest(thinking)) {
+            if (!native && !hasSessionDigest(thinking)) {
                 log.info(`Turn ${turnNum}: <end_task> 缺少 SESSION_DIGEST，要求补充摘要`);
                 turns.push(turn);
                 const observation = buildMissingDigestObservation();
@@ -949,6 +930,7 @@ export async function runCodeActSession(
 
                 // 如果 sandbox 进程已死或本轮执行超时，立即终止 session（不再用卡住的 worker 重试）。
                 if (!sandbox.isAlive() || isCodeExecutionTimeoutError(errorMsg)) {
+                    if (action) messages.push({ role: "user", toolCallId: action.id, content: errorMsg });
                     log.error("Sandbox execution aborted, ending session", { sessionId, turn: turnNum, error: errorMsg });
                     turns.push(turn);
 
@@ -998,6 +980,7 @@ export async function runCodeActSession(
             messages.push({
                 role: "user",
                 content: observation,
+                ...(action ? { toolCallId: action.id } : {}),
                 ...(pending?.imageParts?.length ? { imageParts: pending.imageParts } : {}),
             });
             continue;
@@ -1066,7 +1049,7 @@ export async function runCodeActSession(
             turnStatus += `\n[💡 JS 顶层变量和函数会在本次 task 的 turn 间保留；task 结束后清理。需要跨 task / remind 保留的状态请存入 ctx 对象]`;
         }
         if (remaining === 0) {
-            turnStatus += `\n[⚠ 操作轮次已用尽；下一轮仅允许纯文本 SESSION_DIGEST 和 <end_task>，不会执行代码]`;
+            turnStatus += native ? "\n操作轮次已用尽，下一轮仅调用 finish。" : `\n[⚠ 操作轮次已用尽；下一轮仅允许纯文本 SESSION_DIGEST 和 <end_task>，不会执行代码]`;
         } else if (remaining === 1) {
             turnStatus += `\n[⚠ 仅剩 1 轮，请尽快完成操作]`;
         }
@@ -1086,6 +1069,7 @@ export async function runCodeActSession(
             messages.push({
                 role: "user",
                 content: observation,
+                ...(action ? { toolCallId: action.id } : {}),
                 ...(execObsImageParts?.length ? { imageParts: execObsImageParts } : {}),
             });
         }
@@ -1155,6 +1139,55 @@ export async function runCodeActSession(
             });
         }
     }
+}
+
+function nativeTurn(request: ReturnType<typeof parseAction>) {
+    const { action, input, error } = request;
+    const done = action?.name === "finish";
+    const codeBlocks: CodeBlock[] = action && input && !done
+        ? [{ lang: action.name === "bash" ? "bash" : "js", code: input }] : [];
+    return {
+        assistantText: input ?? TOOL_FORMAT_ERROR_HISTORY, codeBlocks, hasEndTurn: done,
+        thinking: done ? `[SESSION_DIGEST]${input}[/SESSION_DIGEST]` : "",
+        formatError: error, adapted: false,
+    };
+}
+
+function parseTextTurn(content: string, turnNum: number, sessionId: string) {
+    // Validate the whole output before first-code-block truncation. A mixed
+    // native/DSML response must not execute one action and hide the other.
+    const dsml = normalizeDsmlResponse(content, "session");
+    let rawAssistantText = dsml.response;
+    if (dsml.method) log.info("DSML action adapted to CodeAct", { sessionId, turn: turnNum, method: dsml.method });
+
+    // ─── 检测 <end_task> 显式终止标记 ───
+    let hasEndTurn = rawAssistantText.includes(END_TURN_MARKER);
+
+    // ─── 防御：代码块 + <end_task> 共存时，剥离 <end_task> ───
+    // 模型有时会急于在代码块后附加 <end_task>，但它还没看到执行结果。
+    // 此处强制忽略，让代码执行后照常回送 observation，模型在下一轮再决定是否结束。
+    const { codeBlocks: probeBlocks } = parseResponse(rawAssistantText);
+    if (hasEndTurn && probeBlocks.length > 0) {
+        log.info(`Turn ${turnNum}: 代码块与 <end_task> 共存，剥离 <end_task>（强制继续）`);
+        hasEndTurn = false;
+        // 从原文中移除 <end_task> 标记，避免存入 history 成为坏 few-shot 信号
+        rawAssistantText = rawAssistantText.replace(END_TURN_MARKER, "").trimEnd();
+    }
+
+    // ─── 截断：只保留第一个完整代码块及其前面的文本 ───
+    // 剥离 <end_task> 后，trimAfterFirstCodeBlock 不再补回 <end_task>
+    const assistantText = trimAfterFirstCodeBlock(rawAssistantText, hasEndTurn);
+    if (assistantText.length < rawAssistantText.length) {
+        log.info(`Turn ${turnNum}: 截断模型输出`, {
+            before: rawAssistantText.length,
+            after: assistantText.length,
+            discarded: rawAssistantText.length - assistantText.length,
+        });
+    }
+    const { thinking, codeBlocks } = parseResponse(assistantText);
+    const formatError = dsml.error ?? (hasUnsupportedToolCall(thinking)
+        ? "Unsupported tool-call or tool-result text; no code executed in this turn" : undefined);
+    return { assistantText, thinking, codeBlocks, hasEndTurn, formatError, adapted: !!dsml.method };
 }
 
 function isCodeExecutionTimeoutError(message: string): boolean {

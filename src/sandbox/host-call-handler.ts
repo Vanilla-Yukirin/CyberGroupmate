@@ -1083,6 +1083,9 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             const [rawQuery, options] = args as [string, { scope?: "facts" | "topics" | "all"; limit?: number } | undefined];
             const query = String(rawQuery ?? "").slice(0, 200);
             const limit = options?.limit ?? 5;
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+                throw new Error("[memory.limit] semanticSearch 的 limit 应为 1 到 100 的整数。请缩小搜索范围。");
+            }
             const embeddingConfig = memory.getEmbeddingConfig();
 
             if (embeddingConfig) {

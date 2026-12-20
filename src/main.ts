@@ -73,6 +73,8 @@ import {
     buildShellWakeDirectTask,
 } from "./subagent/shell-wake-task.js";
 import type { ActiveUserProfile } from "./subagent/types.js";
+import { scopeEnabled } from "./sandbox/process-limits.js";
+import { IsolatedMetaSandbox } from "./meta-sandbox/isolated-meta.js";
 import { MetaSandbox } from "./meta-sandbox/meta-sandbox.js";
 import { buildMetaApiContext } from "./meta-sandbox/meta-api/index.js";
 
@@ -1226,7 +1228,7 @@ async function main(): Promise<void> {
         },
     });
     sandboxDispatchApi = metaApiContext.dispatch;
-    metaSandbox = new MetaSandbox(metaApiContext);
+    metaSandbox = scopeEnabled() ? new IsolatedMetaSandbox(metaApiContext) : new MetaSandbox(metaApiContext);
 
     mainLoop.setMetaSessionHandler(createMetaSessionHandler({
         getPersona: () => loadConfig().persona,

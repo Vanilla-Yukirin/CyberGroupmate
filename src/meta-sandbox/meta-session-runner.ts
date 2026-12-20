@@ -1,4 +1,5 @@
 import { ulid } from "ulid";
+import { parseAction } from "../core/llm/codeact-tools.js";
 import { callLLMWithFallback, type ChatMessage, type LLMCallOptions, type LLMResponse } from "../core/llm.js";
 import type { LLMConfig } from "../core/config.js";
 import { createLogger } from "../core/logger.js";
@@ -218,6 +219,7 @@ export async function runMetaSession(
     const turns: MetaSessionTurn[] = [];
     const maxTurns = config.maxTurns ?? DEFAULT_MAX_TURNS;
     const codeTimeout = config.codeTimeout ?? DEFAULT_CODE_TIMEOUT_MS;
+    const native = llmConfigs[0]?.nativeCodeAct === true;
     const llmCaller = config.llmCaller ?? callLLMWithFallback;
     let firstNoCodeConfirmationPending = false;
     let consecutiveNoCodeResponses = 0;
@@ -270,16 +272,22 @@ export async function runMetaSession(
         try {
             const response = await llmCaller(messages, llmConfigs, {
                 caller: "meta-session",
-                stop: [META_SANDBOX_OBSERVATION_MARKER],
+                ...(native ? { nativeTools: "meta" as const } : { stop: [META_SANDBOX_OBSERVATION_MARKER] }),
                 timeoutMs: config.llmTimeoutMs,
                 ...(config.contextManifest ? { contextManifest: config.contextManifest } : {}),
             });
-            const dsml = normalizeDsmlResponse(response.content, "meta");
-            let assistantMessage = dsml.response.trim();
-            let parsed = dsml.error ? { thinking: assistantMessage, code: undefined } : parseMetaResponse(assistantMessage);
-            if (dsml.method) log.info("DSML action adapted to Meta CodeAct", { sessionId, turn, method: dsml.method });
+            const request = native ? parseAction(response, "meta") : undefined;
+            const action = request?.action;
+            const dsml = request ? undefined : normalizeDsmlResponse(response.content, "meta");
+            const error = request?.error ?? dsml?.error;
+            const assistantMessage = request?.input ?? dsml?.response.trim() ?? "";
+            const hasEndTurn = request ? action?.name === "finish" : !error && assistantMessage.includes(END_TURN_MARKER);
+            const parsed = request
+                ? { thinking: hasEndTurn ? `[SESSION_DIGEST]${assistantMessage}[/SESSION_DIGEST]` : "",
+                    code: action?.name === "execute_code" ? assistantMessage : undefined }
+                : error ? { thinking: assistantMessage, code: undefined } : parseMetaResponse(assistantMessage);
+            if (dsml?.method) log.info("DSML action adapted to Meta CodeAct", { sessionId, turn, method: dsml.method });
             const hasCode = Boolean(parsed.code);
-            let hasEndTurn = !dsml.error && assistantMessage.includes(END_TURN_MARKER);
             if (hasCode && hasEndTurn) {
                 log.info("Meta session response included code and end_turn; end_turn is ignored until a later pure-text turn", {
                     sessionId,
@@ -297,18 +305,19 @@ export async function runMetaSession(
 
             const invalidResponse = !parsed.code && !hasEndTurn;
             if (invalidResponse) {
-                turnRecord.formatError = dsml.error ?? "No runnable code or <end_turn>";
+                turnRecord.formatError = error ?? "No runnable code or <end_turn>";
             }
 
             turns.push(turnRecord);
             const assistantHistoryContent = invalidResponse
-                ? (dsml.error ? DSML_ERROR_HISTORY : NO_CODE_HISTORY)
-                : buildAssistantHistoryContent(assistantMessage);
+                ? (native || !error ? NO_CODE_HISTORY : DSML_ERROR_HISTORY)
+                : native ? assistantMessage : buildAssistantHistoryContent(assistantMessage);
             if (assistantHistoryContent) {
                 messages.push({
                     role: "assistant",
                     content: assistantHistoryContent,
-                    ...(!invalidResponse && !dsml.method && response.reasoning ? { reasoning: response.reasoning } : {}),
+                    ...(action ? { toolCall: action } : {}),
+                    ...(!invalidResponse && !dsml?.method && response.reasoning ? { reasoning: response.reasoning } : {}),
                 });
             }
             syncMetaCodeActState(sessionId, messages, turns, true);
@@ -320,11 +329,16 @@ export async function runMetaSession(
                 isProcessing: true,
             });
 
+            if (action?.name === "finish") {
+                messages.push({ role: "user", toolCallId: action.id, content: "摘要已记录。" });
+                return finalize("end_turn");
+            }
             if (!parsed.code) {
                 if (hasEndTurn) {
                     consecutiveNoCodeResponses = 0;
                 } else if (++consecutiveNoCodeResponses >= MAX_CONSECUTIVE_NO_CODE_RESPONSES) {
-                    const error = `Meta produced no runnable code or <end_turn> in ${MAX_CONSECUTIVE_NO_CODE_RESPONSES} consecutive responses`;
+                    const error = native ? "连续多轮没有收到合法工具调用，任务未完成。"
+                        : `Meta produced no runnable code or <end_turn> in ${MAX_CONSECUTIVE_NO_CODE_RESPONSES} consecutive responses`;
                     const observation = `[Meta runner outcome] ${error}. Session stopped; earlier code and real observations remain in history. Unfinished work is not confirmed complete.`;
                     turnRecord.observation = observation;
                     messages.push({ role: "user", content: observation });
@@ -332,8 +346,8 @@ export async function runMetaSession(
                     return finalize("no_code", error);
                 }
 
-                if (dsml.error) {
-                    const observation = `[MetaSandbox observation] ${dsml.error}. No action executed. Use one supported JavaScript code block with the documented API; unfinished work is not complete.`;
+                if (error) {
+                    const observation = native ? error : `[MetaSandbox observation] ${error}. No action executed. Use one supported JavaScript code block with the documented API; unfinished work is not complete.`;
                     turnRecord.observation = observation;
                     messages.push({ role: "user", content: observation });
                     syncMetaCodeActState(sessionId, messages, turns, true);
@@ -456,7 +470,7 @@ export async function runMetaSession(
             const prefix = META_SANDBOX_OBSERVATION_MARKER + "\n";
             observationOutput = sandbox.boundObservation(sanitizePromptTimestamps(observationOutput, "timestamp"), prefix);
             turnRecord.observation = observationOutput;
-            messages.push({ role: "user", content: prefix + observationOutput });
+            messages.push({ role: "user", content: prefix + observationOutput, ...(action ? { toolCallId: action.id } : {}) });
             syncMetaCodeActState(sessionId, messages, turns, true);
             emitMetaProgress(sessionId, {
                 turn,

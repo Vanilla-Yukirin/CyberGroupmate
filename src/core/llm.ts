@@ -28,6 +28,7 @@ import { recordTokenCalibrationFromUsage } from "../memory-v2/token-calibration.
 import { EventEmitter } from "node:events";
 
 // Provider 实现
+import { nativeInstructions, type ToolScope } from "./llm/codeact-tools.js";
 import { callOpenAI } from "./llm/openai.js";
 import { callOpenAIResponses } from "./llm/openai-responses.js";
 import { callAnthropic } from "./llm/anthropic.js";
@@ -127,6 +128,7 @@ export interface LLMRetryEvent {
 
 /** LLM 调用选项（可覆盖默认配置） */
 export interface LLMCallOptions {
+    nativeTools?: ToolScope;
     /** 覆盖默认温度 */
     temperature?: number;
     /** 覆盖默认 max tokens */
@@ -367,6 +369,15 @@ export async function callLLM(
     config: LLMConfig,
     options?: LLMCallOptions
 ): Promise<LLMResponse> {
+    if (options?.nativeTools) {
+        if (config.provider !== "openai" && config.provider !== "openai_responses") {
+            throw new Error("Native CodeAct needs a Chat Completions or Responses function-calling profile");
+        }
+        const index = messages.findIndex(m => m.role === "system");
+        messages = messages.slice();
+        if (index === -1) messages.unshift({ role: "system", content: nativeInstructions });
+        else messages[index] = { ...messages[index], content: messages[index].content + "\n\n" + nativeInstructions };
+    }
     // ── per-profile replyPrompt：按实际选中的 profile 追加到最后一条 user 消息（不改原数组） ──
     // 放在 callLLM 入口，使 fallback 选中 configs[i] 时用的是 configs[i] 自己的 replyPrompt。
     if (options?.applyReplyPrompt && config.replyPrompt) {
@@ -546,7 +557,7 @@ async function _callLLMSingleKeyInner(
             ) ? options.prefill : undefined;
             // 某些模型或兼容网关不接受 stop 参数；由 profile 统一屏蔽，
             // 这样 fallback chain 中每个 profile 都能按自身能力决定是否发送。
-            const stop = config.omit_stop_sequence ? undefined : options?.stop;
+            const stop = options?.nativeTools || config.omit_stop_sequence ? undefined : options?.stop;
 
             // 创建本次 fetch 的 AbortSignal：合并超时 + 用户取消
             const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -561,9 +572,9 @@ async function _callLLMSingleKeyInner(
             } else if (config.provider === "google") {
                 result = await callGoogle(messages, config, model, temperature, maxTokens, thinkingLevel, prefill, stop, combinedSignal);
             } else if (config.provider === "openai_responses") {
-                result = await callOpenAIResponses(messages, config, model, temperature, maxTokens, thinkingLevel, prefill, stop, combinedSignal);
+                result = await callOpenAIResponses(messages, config, model, temperature, maxTokens, thinkingLevel, prefill, stop, combinedSignal, options?.nativeTools);
             } else {
-                result = await callOpenAI(messages, config, model, temperature, maxTokens, thinkingLevel, prefill, stop, combinedSignal);
+                result = await callOpenAI(messages, config, model, temperature, maxTokens, thinkingLevel, prefill, stop, combinedSignal, options?.nativeTools);
             }
 
             // ── 自动拼接 prefill 前缀到返回内容 ──
@@ -579,11 +590,12 @@ async function _callLLMSingleKeyInner(
 
             // ── 发射 llm:response 事件 ──
             if (llmEvents.listenerCount("llm:response") > 0) {
+                const contentPreview = result.toolCalls?.length ? JSON.stringify(result.toolCalls) : result.content;
                 const responseEvent: LLMResponseEvent = {
                     callId,
                     caller,
-                    contentPreview: result.content,
-                    contentLength: result.content.length,
+                    contentPreview,
+                    contentLength: contentPreview.length,
                     usage: result.usage,
                     reasoning: toReasoningLog(result.reasoning, result.usage?.reasoningTokens),
                     durationMs: Date.now() - startTime,

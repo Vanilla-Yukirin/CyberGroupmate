@@ -1,3 +1,4 @@
+import { toolHistory, type ToolHistory } from "../core/llm/types.js";
 import { compactOutput } from "../core/tool-output.js";
 import type { LLMConfig, VisionConfig } from "../core/config.js";
 import type { ChatMessage } from "../core/llm.js";
@@ -25,7 +26,7 @@ const log = createLogger("meta-session-handler");
 const DEFAULT_BASE_SKILLS = ["runtime", "fs", "skills", "mcp", "cron", "todo", "memory", "privacy", "dispatch", "vision", "shell"];
 const META_END_TURN_MARKER = "<end_turn>";
 const META_RUNNER_NOTICE_PREFIX = "[Meta runner notice]";
-type MetaHistoryMessage = Pick<MetaSessionHistoryEntry, "role" | "content" | "reasoning">;
+type MetaHistoryMessage = ToolHistory & Pick<MetaSessionHistoryEntry, "role" | "content" | "reasoning">;
 export interface MetaSessionHandler {
     (entries: AttentionQueueEntry[], callbacks: SubagentCallback[]): Promise<(MetaSessionResult & { attendResults?: AttendResult[] }) | null>;
     resetMetaSessionContext?: () => void;
@@ -157,13 +158,14 @@ function enforceMetaTokenBudget(messages: ChatMessage[], llmConfig?: LLMConfig):
 
 function loadMetaSessionHistory(deps: MetaSessionHandlerDeps): ChatMessage[] {
     const sessionHistory: ChatMessage[] = deps.globalState.getMetaSessionHistory().flatMap((message) => {
-        const content = normalizeMetaSessionHistoryContent(message);
+        const content = message.toolCall ? message.content : normalizeMetaSessionHistoryContent(message);
         if (!content) {
             return [];
         }
         return [{
             role: message.role,
             content,
+            ...toolHistory(message),
             ...(message.reasoning ? { reasoning: message.reasoning } : {}),
         }];
     });
@@ -341,13 +343,14 @@ function collectMetaSessionHistory(messages: ChatMessage[]): MetaHistoryMessage[
         if ((message.role !== "assistant" && message.role !== "user") || !message.content.trim()) {
             return [];
         }
-        const content = normalizeMetaSessionHistoryContent(message);
+        const content = message.toolCall ? message.content : normalizeMetaSessionHistoryContent(message);
         if (!content) {
             return [];
         }
         return [{
             role: message.role,
             content,
+            ...toolHistory(message),
             ...(message.reasoning ? { reasoning: message.reasoning } : {}),
         }];
     });

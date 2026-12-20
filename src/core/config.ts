@@ -42,6 +42,8 @@ export interface LLMConfig {
     omit_temperature?: boolean;
     /** 设为 true 则忽略调用方传入的 stop sequences，不向 provider 发送 */
     omit_stop_sequence?: boolean;
+    /** First profile selects the CodeAct protocol for the whole turn chain. */
+    nativeCodeAct?: boolean;
     maxTokens: number;
     /** 模型允许的最大上下文输入 token 数。用于触发 compact。未设置则使用 context_budget.effective_context_window（默认 32000） */
     maxContextTokens?: number;
@@ -1415,6 +1417,7 @@ function parseLLMProfile(raw: Record<string, unknown>): LLMConfig {
         model: str(raw.model) ?? DEFAULT_LLM.model,
         temperature: num(raw.temperature, DEFAULT_LLM.temperature),
         omit_temperature: Boolean(raw.omit_temperature ?? DEFAULT_LLM.omit_temperature),
+        nativeCodeAct: raw.native_codeact === true,
         omit_stop_sequence: Boolean(raw.omit_stop_sequence ?? DEFAULT_LLM.omit_stop_sequence),
         maxTokens: num(raw.max_tokens, DEFAULT_LLM.maxTokens),
         maxContextTokens: raw.max_context_tokens != null ? num(raw.max_context_tokens, 0) : undefined,
@@ -1553,6 +1556,7 @@ export function serializeConfigToObject(config: AppConfig): Record<string, unkno
         if (p.replyPrompt) entry.reply_prompt = p.replyPrompt;
         if (p.supportsPrefill === false) entry.supports_prefill = false;
         if (p.omit_temperature === true) entry.omit_temperature = true;
+        if (p.nativeCodeAct) entry.native_codeact = true;
         if (p.omit_stop_sequence === true) entry.omit_stop_sequence = true;
         if (p.pricing) {
             const pricing: Record<string, unknown> = {

@@ -15,6 +15,7 @@ import type {
     TopicSearchResult,
     InteractionSearchResult,
 } from "../memory-v2/types.js";
+import type { ToolHistory } from "../core/llm/types.js";
 import type { SnapshotMessage } from "../memory-v2/message-snapshot.js";
 import type { MessageMention } from "../core/message-provenance.js";
 
@@ -550,7 +551,7 @@ export interface SessionDigestEntry {
     metadata?: Record<string, unknown>;
 }
 
-export interface MetaSessionHistoryEntry {
+export interface MetaSessionHistoryEntry extends ToolHistory {
     role: "user" | "assistant";
     content: string;
     /** 与 assistant turn 一起持久化的 provider 原生推理状态。 */

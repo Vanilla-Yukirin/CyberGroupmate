@@ -7,7 +7,6 @@
  */
 
 import {
-    readFileSync,
     openSync, closeSync, readSync, realpathSync, fstatSync, constants,
     writeFileSync,
     appendFileSync,
@@ -70,6 +69,33 @@ function safePath(userPath: string): string {
     return resolved;
 }
 
+function checkSize(bytes: number, writing = false): void {
+    if (bytes > MAX_FILE_SIZE) {
+        const hint = writing
+            ? "未写入。请缩小结果或分文件保存。"
+            : "请用 fs.readLines(path, { offset: 1, limit: 100 }) 分页预览，或用 bash 流式筛选。";
+        throw new Error(`[fs.size] ${bytes} bytes 超过单文件限制 ${MAX_FILE_SIZE} bytes (5 MiB)。${hint}`);
+    }
+}
+
+/** Read and edit share a bounded snapshot. Never pass a truncated document to JS. */
+function readText(file: string): string {
+    const fd = openSync(safePath(realpathSync(file)), constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) throw new Error("fs 只支持普通文件，请先用 fs.readdir 查看目录。");
+        checkSize(stat.size);
+        const data = Buffer.allocUnsafe(stat.size);
+        for (let offset = 0; offset < data.length;) {
+            const n = readSync(fd, data, offset, data.length - offset, null);
+            if (!n) throw new Error("文件读取时已变化，请重新读取。");
+            offset += n;
+        }
+        if (fstatSync(fd).size !== stat.size) throw new Error("文件读取时已变化，请重新读取。");
+        return data.toString("utf8");
+    } finally { closeSync(fd); }
+}
+
 function normalizeReadOptions(options?: ReadFileOptions): Required<ReadFileOptions> {
     const startLine = options?.startLine == null ? 1 : Math.trunc(options.startLine);
     const endLine = options?.endLine == null ? Number.MAX_SAFE_INTEGER : Math.trunc(options.endLine);
@@ -96,10 +122,6 @@ function sliceLines(content: string, options?: ReadFileOptions): string {
         return selected.map((line, index) => `${normalized.startLine + index}: ${line}`).join("\n");
     }
     return selected.join("\n");
-}
-
-function escapeRegExp(value: string): string {
-    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function parseUnifiedPatch(diff: string): PatchHunk[] {
@@ -240,14 +262,8 @@ export const filesystem = {
         if (!existsSync(resolved)) {
             throw new Error(`文件不存在: ${path}`);
         }
-        const stat = statSync(resolved);
-        if (stat.isDirectory()) {
-            throw new Error(`"${path}" 是目录，不是文件。请使用 fs.readdir() 列出目录内容。`);
-        }
-        if (stat.size > MAX_FILE_SIZE) {
-            throw new Error(`文件过大: ${path} (${(stat.size / 1024 / 1024).toFixed(1)}MB)，限制 ${MAX_FILE_SIZE / 1024 / 1024}MB`);
-        }
-        return sliceLines(readFileSync(resolved, "utf-8"), options);
+        const text = readText(resolved);
+        return options ? sliceLines(text, options) : text;
     },
 
     /**
@@ -255,10 +271,7 @@ export const filesystem = {
      */
     writeFile(path: string, content: string): void {
         const resolved = safePath(path);
-        const contentBytes = Buffer.byteLength(content, "utf-8");
-        if (contentBytes > MAX_FILE_SIZE) {
-            throw new Error(`内容过大 (${(contentBytes / 1024 / 1024).toFixed(1)}MB)，限制 ${MAX_FILE_SIZE / 1024 / 1024}MB`);
-        }
+        checkSize(Buffer.byteLength(content), true);
         const dir = resolve(resolved, "..");
         if (!existsSync(dir)) {
             mkdirSync(dir, { recursive: true });
@@ -273,10 +286,8 @@ export const filesystem = {
      */
     writeFileBinary(path: string, base64: string): void {
         const resolved = safePath(path);
+        checkSize(Buffer.byteLength(base64, "base64"), true);
         const buf = Buffer.from(base64, "base64");
-        if (buf.length > MAX_FILE_SIZE) {
-            throw new Error(`内容过大 (${(buf.length / 1024 / 1024).toFixed(1)}MB)，限制 ${MAX_FILE_SIZE / 1024 / 1024}MB`);
-        }
         const dir = resolve(resolved, "..");
         if (!existsSync(dir)) {
             mkdirSync(dir, { recursive: true });
@@ -293,6 +304,8 @@ export const filesystem = {
         if (!existsSync(dir)) {
             mkdirSync(dir, { recursive: true });
         }
+        const current = existsSync(resolved) ? statSync(resolved).size : 0;
+        checkSize(current + Buffer.byteLength(content), true);
         appendFileSync(resolved, content, "utf-8");
     },
 
@@ -304,20 +317,18 @@ export const filesystem = {
         if (!existsSync(resolved)) {
             throw new Error(`文件不存在: ${path}`);
         }
-        const stat = statSync(resolved);
-        if (stat.isDirectory()) {
-            throw new Error(`"${path}" 是目录，不是文件。`);
+        if (!search) throw new Error("search 不能为空");
+        const original = readText(resolved);
+        let count = 0;
+        for (let i = original.indexOf(search); i >= 0; i = original.indexOf(search, i + search.length)) {
+            count++;
+            if (!options?.all) break;
         }
-        if (!search) {
-            throw new Error("search 不能为空");
-        }
-        const original = readFileSync(resolved, "utf-8");
-        const pattern = new RegExp(escapeRegExp(search), options?.all ? "g" : "");
-        const count = original.match(pattern)?.length ?? 0;
-        if (count === 0) {
-            throw new Error(`未找到要替换的内容: ${search}`);
-        }
-        writeFileSync(resolved, original.replace(pattern, replacement), "utf-8");
+        if (!count) throw new Error(`未找到要替换的内容: ${search.slice(0, 200)}`);
+        checkSize(Buffer.byteLength(original) + count * (Buffer.byteLength(replacement) - Buffer.byteLength(search)), true);
+        // Both arguments are literals, including dollar signs in source code.
+        const next = options?.all ? original.replaceAll(search, () => replacement) : original.replace(search, () => replacement);
+        writeFileSync(resolved, next, "utf-8");
         return { ok: true, count };
     },
 
@@ -329,12 +340,10 @@ export const filesystem = {
         if (!existsSync(resolved)) {
             throw new Error(`文件不存在: ${path}`);
         }
-        const stat = statSync(resolved);
-        if (stat.isDirectory()) {
-            throw new Error(`"${path}" 是目录，不是文件。`);
-        }
-        const original = readFileSync(resolved, "utf-8");
-        writeFileSync(resolved, applyUnifiedPatch(original, diff), "utf-8");
+        checkSize(Buffer.byteLength(diff));
+        const next = applyUnifiedPatch(readText(resolved), diff);
+        checkSize(Buffer.byteLength(next), true);
+        writeFileSync(resolved, next, "utf-8");
         return { ok: true };
     },
 

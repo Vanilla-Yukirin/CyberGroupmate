@@ -13,6 +13,7 @@
  * 参考设计：subagent.md §9, subtask.md S6
  */
 
+import { toolHistory, type ToolHistory } from "../core/llm/types.js";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
@@ -285,7 +286,7 @@ export class GlobalState {
     }
 
     appendMetaSessionHistory(
-        messages: Array<Pick<MetaSessionHistoryEntry, "role" | "content"> & Partial<Pick<MetaSessionHistoryEntry, "reasoning" | "timestamp">>>,
+        messages: Array<Pick<MetaSessionHistoryEntry, "role" | "content"> & ToolHistory & Partial<Pick<MetaSessionHistoryEntry, "reasoning" | "timestamp">>>,
     ): void {
         let appended = 0;
 
@@ -302,6 +303,7 @@ export class GlobalState {
             this.state.metaSessionHistory.push({
                 role: message.role,
                 content,
+                ...toolHistory(message),
                 ...(message.reasoning ? { reasoning: message.reasoning } : {}),
                 timestamp: message.timestamp ?? new Date().toISOString(),
             });

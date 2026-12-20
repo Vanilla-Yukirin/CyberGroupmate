@@ -2,6 +2,7 @@
  * llm/types.ts — LLM Provider 共享类型
  */
 
+import type { Action, ToolCall } from "./codeact-tools.js";
 import type { LLMConfig } from "../config.js";
 
 /** 多模态图片附件 */
@@ -49,8 +50,20 @@ export type LLMReasoning = {
     }
 );
 
-/** OpenAI 格式消息 */
-export interface ChatMessage {
+/** Native tool identity. The paired message content holds the single argument or result. */
+export interface ToolHistory {
+    toolCall?: Action;
+    toolCallId?: string;
+}
+
+export function toolHistory(m: ToolHistory): ToolHistory {
+    return {
+        ...(m.toolCall ? { toolCall: m.toolCall } : {}),
+        ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+    };
+}
+
+export interface ChatMessage extends ToolHistory {
     role: "system" | "user" | "assistant";
     content: string;
     /** 可选作用域：用于在多场景设计下过滤消息 */
@@ -69,6 +82,7 @@ export interface ChatMessage {
 
 /** LLM 调用结果 */
 export interface LLMResponse {
+    toolCalls?: ToolCall[];
     /** 生成的文本 */
     content: string;
     /** 必须附着到对应 assistant ChatMessage，供后续调用原样回传。 */

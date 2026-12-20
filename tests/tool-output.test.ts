@@ -197,3 +197,20 @@ it("pages files by line with bounded byte and long-line previews, rejecting bina
     writeFileSync(path, Buffer.from([0xff, 0xfe]));
     assert.throws(() => filesystem.readLines(path));
 });
+
+it("rejects oversized file edits before modifying the original, including multi-byte growth", t => {
+    const path = join(temporary(t, process.cwd()), "cap.txt");
+    const max = 5 * 1024 * 1024;
+    writeFileSync(path, "a".repeat(max + 1));
+    assert.throws(() => filesystem.readFile(path), /fs.readLines/);
+    assert.throws(() => filesystem.patch(path, "@@ -1 +1 @@\n+ok"), /fs.size/);
+    assert.throws(() => filesystem.replace(path, "a", ""), /fs.size/);
+    const original = "a".repeat(max - 1);
+    writeFileSync(path, original);
+    assert.throws(() => filesystem.appendFile(path, "好"), /fs.size/);
+    assert.throws(() => filesystem.replace(path, "a", "你好", { all: true }), /fs.size/);
+    assert.throws(() => filesystem.patch(path, "@@ -1,0 +1 @@\n+好"), /fs.size/);
+    assert.equal(filesystem.readFile(path), original);
+    filesystem.appendFile(path, "\n");
+    assert.equal(filesystem.readFile(path), original + "\n");
+});

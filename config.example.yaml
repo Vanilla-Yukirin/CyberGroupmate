@@ -80,6 +80,8 @@ llm_profiles:
   #     output: 10.00
   #     cached_input: 1.25
 
+  # 在 session 或 meta 的首选 profile 设置 native_codeact: true 启用原生工具。
+  # 同一条回退链均需支持 OpenAI Chat / Responses 函数调用。省略时保持原有文本协议。
   # provider: openai 的 profile 可设置 chat_request_mode: stream | non_stream。
   # 默认 non_stream；stream 使用 Chat Completions SSE，在后台聚合正文、推理和用量后返回。
   # 例如 ClinePass 等需要流式兼容的网关，设置 chat_request_mode: stream。

@@ -2,6 +2,7 @@
  * llm/openai-responses.ts — OpenAI Responses API（官方 SDK）调用
  */
 
+import { actionArguments, codeActTools, pairedAction, type ToolScope } from "./codeact-tools.js";
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import type { ReasoningEffort } from "openai/resources/shared.js";
@@ -21,7 +22,7 @@ import type { ChatMessage, LLMResponse } from "./types.js";
 const log = createLogger("openai-responses");
 
 type ResponsesUsage = NonNullable<Response["usage"]>;
-type ResponsesResult = Pick<Response, "output_text" | "usage" | "output"> & { id?: string };
+type ResponsesResult = Pick<Response, "output_text" | "usage" | "output"> & { id?: string; status?: string | null };
 
 interface WebSocketPendingResponse {
     resolve: (result: ResponsesResult) => void;
@@ -53,6 +54,7 @@ export async function callOpenAIResponses(
     prefill?: string,
     stop?: string[],
     signal?: AbortSignal,
+    nativeTools?: ToolScope,
 ): Promise<LLMResponse> {
     const client = new OpenAI({
         apiKey: config.apiKey,
@@ -66,7 +68,7 @@ export async function callOpenAIResponses(
         .filter(Boolean);
 
     const originKey = reasoningOriginKey(config, model);
-    const input = buildResponsesInput(messages, originKey);
+    const input = buildResponsesInput(messages, originKey, !!nativeTools);
 
     if (prefill) {
         input.push({
@@ -89,6 +91,9 @@ export async function callOpenAIResponses(
         ...(reasoningEffort ? { reasoning: { effort: reasoningEffort as ReasoningEffort } } : {}),
         ...(stop && stop.length > 0 ? { stop } : {}),
         ...(config.extraBody ?? {}),
+        ...(nativeTools ? {
+            stop: undefined, tools: codeActTools(nativeTools), parallel_tool_calls: false, tool_choice: "required" as const,
+        } : {}),
     };
 
     const requestMode = config.responsesRequestMode ?? "non_stream";
@@ -122,12 +127,19 @@ export async function callOpenAIResponses(
     const reasoningItems = response.output
         ?.filter((item) => item.type === "reasoning")
         .map((item) => ({ ...item } as unknown as Record<string, unknown>));
-    if (!content) {
+    const functions = nativeTools ? response.output?.filter(item => item.type === "function_call") : undefined;
+    if (functions?.length && ((response.status && response.status !== "completed")
+        || functions.some(item => item.status && item.status !== "completed"))) {
+        throw new Error("Incomplete Responses tool call");
+    }
+    const toolCalls = functions?.map(item => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
+    if (!content && !toolCalls?.length) {
         throw new Error(`LLM returned empty response (0 chars) from model ${model}`);
     }
 
     return {
         content,
+        ...(toolCalls?.length ? { toolCalls } : {}),
         reasoning: reasoningItems?.length || (websocketSessionId && response.id)
             ? {
                 provider: "openai_responses",
@@ -157,10 +169,14 @@ export async function callOpenAIResponses(
 function buildResponsesInput(
     messages: ChatMessage[],
     originKey: string,
+    native: boolean,
     includeReasoning = true,
+    start = 0,
 ): ResponseInput {
     const input: ResponseInput = [];
-    for (const m of messages.filter(m => m.role !== "system")) {
+    for (let i = start; i < messages.length; i++) {
+        const m = messages[i];
+        if (m.role === "system") continue;
         if (
             includeReasoning && m.role === "assistant"
             && m.reasoning?.provider === "openai_responses"
@@ -168,8 +184,19 @@ function buildResponsesInput(
         ) {
             input.push(...m.reasoning.items as unknown as ResponseInputItem[]);
         }
+        const action = native && pairedAction(messages, i);
+        if (action) {
+            input.push({ type: "function_call", call_id: action.id, name: action.name,
+                arguments: actionArguments(action, m.content) });
+            continue;
+        }
+        const result = native && pairedAction(messages, i - 1);
+        if (result) {
+            input.push({ type: "function_call_output", call_id: result.id, output: m.content });
+            if (!m.imageParts?.length) continue;
+        }
         if (m.imageParts && m.imageParts.length > 0 && m.role === "user") {
-            const content: ResponseInputMessageContentList = [{ type: "input_text", text: m.content }];
+            const content: ResponseInputMessageContentList = [{ type: "input_text", text: result ? "执行结果附件" : m.content }];
             for (const img of m.imageParts) {
                 content.push({
                     type: "input_image",
@@ -193,6 +220,7 @@ function buildResponsesInput(
 }
 
 function findWebSocketContinuation(
+    native: boolean,
     messages: ChatMessage[],
     profileKey: string,
 ): { session: ResponsesWebSocketSession; responseId: string; input: ResponseInput } | undefined {
@@ -210,7 +238,7 @@ function findWebSocketContinuation(
         return {
             session,
             responseId: reasoning.responseId,
-            input: buildResponsesInput(messages.slice(index + 1), profileKey),
+            input: buildResponsesInput(messages, profileKey, native, true, index + 1),
         };
     }
     return undefined;
@@ -224,8 +252,9 @@ async function callOpenAIResponsesWebSocket(
     prefill?: string,
     signal?: AbortSignal,
 ): Promise<{ response: ResponsesResult; sessionId: string }> {
-    const continuation = findWebSocketContinuation(messages, profileKey);
-    const incrementalInput = continuation?.input ?? buildResponsesInput(messages, profileKey, false);
+    const native = !!requestBody.tools;
+    const continuation = findWebSocketContinuation(native, messages, profileKey);
+    const incrementalInput = continuation?.input ?? buildResponsesInput(messages, profileKey, native, false);
     if (prefill) incrementalInput.push({ role: "assistant", content: prefill });
 
     let session: ResponsesWebSocketSession | undefined;
@@ -362,22 +391,27 @@ function handleResponsesWebSocketEvent(session: ResponsesWebSocketSession, raw: 
 
     const response = event.response ?? {};
     const completedOutput = Array.isArray(response.output) ? response.output : [];
-    const completedIds = new Set(completedOutput.flatMap((item: Record<string, unknown>) =>
-        typeof item.id === "string" ? [item.id] : [],
-    ));
-    const output = [
-        ...pending.output.filter(item => typeof item.id !== "string" || !completedIds.has(item.id)),
-        ...completedOutput,
-    ] as Response["output"];
+    const output = mergeResponseOutput(pending.output, completedOutput);
     const outputText = pending.outputText || extractResponsesOutputText(output);
     pending.abortCleanup?.();
     session.pending = undefined;
     pending.resolve({
         id: response.id ?? pending.responseId,
+        status: event.type === "response.completed" ? "completed" : "incomplete",
         output_text: outputText,
         output,
         usage: response.usage,
     });
+}
+
+// Gateways may supply an item only on output_item.done, or repeat it without an item id.
+function mergeResponseOutput(pending: Response["output"], completed: Response["output"]): Response["output"] {
+    const missing = pending.filter(item => !completed.some(final =>
+        (item.id && item.id === final.id)
+        || (item.type === "function_call" && final.type === "function_call" && item.call_id === final.call_id)
+        || (item.type === "reasoning" && final.type === "reasoning" && !item.id)
+    ));
+    return [...missing, ...completed];
 }
 
 function extractResponsesOutputText(output: Response["output"]): string {
@@ -465,7 +499,7 @@ export async function collectResponseFromStream(stream: AsyncIterable<ResponseSt
             if (event.type === "response.output_text.delta") {
                 outputText += event.delta;
             }
-            if (event.type === "response.output_item.done" && event.item.type === "reasoning") {
+            if (event.type === "response.output_item.done" && (event.item.type === "reasoning" || event.item.type === "function_call")) {
                 output.push(event.item);
             }
             if (event.type === "response.completed") {
@@ -475,10 +509,7 @@ export async function collectResponseFromStream(stream: AsyncIterable<ResponseSt
                 }
                 usage = event.response.usage ?? usage;
                 const completedOutput = event.response.output ?? [];
-                const completedHasReasoning = completedOutput.some(item => item.type === "reasoning");
-                output = completedHasReasoning
-                    ? completedOutput
-                    : [...output, ...completedOutput];
+                output = mergeResponseOutput(output, completedOutput);
             }
         }
     } catch (err) {
@@ -488,7 +519,7 @@ export async function collectResponseFromStream(stream: AsyncIterable<ResponseSt
         throw err;
     }
 
-    return { output_text: outputText, usage, output };
+    return { output_text: outputText, usage, output, status: completed ? "completed" : "incomplete" };
 }
 
 function isPrematureCloseError(err: unknown): boolean {

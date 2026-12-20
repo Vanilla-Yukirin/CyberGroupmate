@@ -46,7 +46,7 @@ export class MetaSandbox {
      * drainPendingAsyncErrors() 取走并注入 observation，保证失败对 agent 可见，
      * 而不是只留在 journal 里悄悄失败。
      */
-    private pendingAsyncErrors: string[] = [];
+    protected pendingAsyncErrors: string[] = [];
 
     private readonly running = new AsyncLocalStorage<{
         storage: ToolOutputs;
@@ -169,9 +169,9 @@ export class MetaSandbox {
         return wrap(apiContext, "") as Record<string, unknown>;
     }
 
-    beginSession(sessionId: string): void {
+    beginSession(sessionId: string, owner: string = randomUUID()): void {
         this.activeSessionId = sessionId;
-        this.storage = new ToolOutputs(randomUUID(), this.outputOptions);
+        this.storage = new ToolOutputs(owner, this.outputOptions);
         this.outputLedger = [];
         this.pendingAsyncErrors = [];
         (this.context as Record<string, unknown>).__metaScope = this.createSessionScope();
@@ -256,7 +256,7 @@ export class MetaSandbox {
         }
     }
 
-    private recordOutput(output: string, error: boolean): void {
+    protected recordOutput(output: string, error: boolean): void {
         this.outputLedger.push({
             index: this.outputLedger.length,
             output,
