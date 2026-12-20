@@ -30,3 +30,27 @@
 - MCP Streamable HTTP 的单次 POST 响应最多 16 MiB，包含分块传输和 SSE。自定义 Skill 的其他网络请求仍按各自实现处理。
 - `memory.semanticSearch` 的 `limit` 范围为 1 至 100。其他查询沿用各自的数据库限制。
 - 模型只接收受限预览。大结果在成功落盘后才会带有本会话的 `outputs.read` 和 `outputs.search` 引用。
+
+## 模拟 QQ 回放
+
+在仓库根目录执行下列命令。它会调用配置中的真实模型，消耗额度。请用合成或已脱敏的题目。
+
+```sh
+node --import tsx scripts/replay-codeact.ts --live config.yaml
+```
+
+可在命令末尾加一个 JSON 文件路径替换内置题目。每项是一组按顺序到达的群消息和一条预期回复。只有消息会发给模型。
+
+```json
+[{"messages":["请算一下 6 × 7，只回数字。"],"expect":"42"}]
+```
+
+每题取 `session` 和 `meta` 的首选模型，分别用文本协议和原生协议跑同一个 `runCodeActSession`，相邻题目交换协议顺序。每场最多三轮，使用短提示词，关闭额外的回复提示词和备用模型。默认两题共八场，包含简单计算和上下文纠正。该测试不经过 Meta 调度、长会话、真实 QQ、模拟打字或平台网络。
+
+脚本只识别发往模拟群的单条 `await onebot.sendText("123456", "回复正文");`，两个参数必须是字面量。它把回执交给真实的消息收集器，不执行模型给的代码或 Shell。其他写法计入 `rejected`，包括一些正常沙箱能够执行的代码。
+
+每场输出一行 `REPLAY` 和 JSON。任一场失败则退出码非零。
+
+- `replyOk` 表示只发了一条且内容完全符合预期，`ok` 还要求会话正常结束。超出轮数时查看 `endReason` 和 `sent`。
+- `firstReplyMs` 是从开始到第一条模拟回执的时间，无回执时为 `null`。`elapsedMs` 包含收尾耗时，`turns` 是会话记录的轮数。
+- `input`、`output`、`cached`、`total` 累加各轮接口返回的 Token 用量，缺失时为 `null`。缓存命中属于输入的一部分。计费、失败重试和线上速度需另查服务商账单与生产记录。
