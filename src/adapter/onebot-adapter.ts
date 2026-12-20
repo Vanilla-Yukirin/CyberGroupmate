@@ -62,8 +62,18 @@ type ExtractTextOptions = {
  * 时去掉扩展名、统一大写，让同一内容收敛到唯一 key。其它形态（base64、face:/mface: 等）原样返回。
  */
 function normalizeQqImageKey(value: string): string {
-    const match = value.match(/^([A-Fa-f0-9]{16,})\.[A-Za-z0-9]+$/);
+    const match = value.match(/^([A-Fa-f0-9]{16,})(?:\.[A-Za-z0-9]+)?$/);
     return match ? match[1].toUpperCase() : value;
+}
+
+class ExpiredQqImage extends Error {}
+
+function qqImageUrl(value: string): URL | undefined {
+    if (!value.startsWith("https://multimedia.nt.qq.com.cn/")) return;
+    try {
+        const url = new URL(value);
+        if (url.pathname === "/download" && url.searchParams.has("rkey") && url.searchParams.get("fileid")) return url;
+    } catch { /* not a signed QQ image */ }
 }
 
 type OneBotMessageSegment = {
@@ -799,7 +809,10 @@ export class OneBotAdapter implements PlatformAdapter {
             case "qq.downloadMedia": {
                 const mediaRef = String(args[0] ?? "");
                 if (!mediaRef) throw new Error("onebot.downloadMedia: mediaRef is required");
-                const buffer = await this.downloadMedia(null, mediaRef);
+                const [, chatId, messageId, uniqueFileId] = args;
+                const buffer = await this.downloadMedia(null, mediaRef, {
+                    chatId: String(chatId ?? ""), messageId: String(messageId ?? ""), uniqueFileId: String(uniqueFileId ?? ""),
+                });
                 return {
                     buffer: buffer.toString("base64"),
                     size: buffer.length,
@@ -899,14 +912,16 @@ export class OneBotAdapter implements PlatformAdapter {
         return prepared;
     }
 
-    async downloadMedia(_rawMessage: unknown, mediaRef: string): Promise<Buffer> {
+    async downloadMedia(_rawMessage: unknown, mediaRef: string,
+        source?: { chatId: string; messageId: string; uniqueFileId: string },
+    ): Promise<Buffer> {
         const ref = mediaRef.trim();
         if (!ref) throw new Error("downloadMedia: mediaRef is required");
 
         let messageLookupError: unknown;
         if (this.looksLikeMessageId(ref)) {
             try {
-                return await this.downloadMediaFromMessage(ref);
+                return await this.downloadMediaFromMessage(ref, !source?.uniqueFileId);
             } catch (err) {
                 messageLookupError = err;
                 log.debug("按消息 ID 下载媒体失败，继续按媒体引用解析", {
@@ -919,6 +934,9 @@ export class OneBotAdapter implements PlatformAdapter {
         try {
             return await this.downloadDirectMediaRef(ref);
         } catch (err) {
+            if (err instanceof ExpiredQqImage && source && this.looksLikeMessageId(source.messageId)) {
+                return this.refreshQqImage(ref, source);
+            }
             if (messageLookupError) {
                 throw new Error(`downloadMedia: cannot resolve mediaRef ${ref}; get_msg failed: ${String(messageLookupError)}; direct lookup failed: ${String(err)}`);
             }
@@ -926,17 +944,54 @@ export class OneBotAdapter implements PlatformAdapter {
         }
     }
 
+    /** Resolve just this attachment, never the first image of a multi-image message. */
+    private async refreshQqImage(ref: string, source: { chatId: string; messageId: string; uniqueFileId: string }): Promise<Buffer> {
+        const original = qqImageUrl(ref)!;
+        const { messageId, chatId, uniqueFileId } = source;
+        const result = await this.callAction("get_msg", { message_id: Number(messageId) }) as Record<string, unknown>;
+        const data = (result?.data ?? result) as Record<string, unknown>;
+        const actualChat = data?.group_id != null
+            ? `onebot:group:${data.group_id}` : `onebot:private:${data?.user_id}`;
+        if (String(data?.message_id) !== messageId || chatId !== actualChat) {
+            throw new Error("get_msg returned a different QQ message or chat");
+        }
+        const info = this.extractMediaInfo(this.normalizeMessageSegments(data.message ?? data.raw_message ?? ""));
+        const images = info?.attachments ?? (info ? [info] : []);
+        const match = images.find(image => {
+            if (image.type !== "photo" && image.type !== "sticker") return false;
+            const url = qqImageUrl(image.url ?? "");
+            if (!url || url.href === original.href) return false;
+            if (uniqueFileId && uniqueFileId !== ref && image.uniqueFileId && image.uniqueFileId !== image.url) {
+                return normalizeQqImageKey(uniqueFileId) === image.uniqueFileId;
+            }
+            return original.searchParams.get("fileid") === url.searchParams.get("fileid");
+        });
+        if (!match?.url) throw new Error("get_msg found no refreshed URL for this QQ image");
+        // Direct retry only. A second expiry must not recurse into get_msg.
+        const buffer = await this.fetchRemoteMedia(match.url);
+        log.info("Refreshed expired QQ image", { messageId, bytes: buffer.length });
+        return buffer;
+    }
+
     private looksLikeMessageId(mediaRef: string): boolean {
         return /^-?\d+$/.test(mediaRef.trim());
     }
 
-    private async downloadMediaFromMessage(messageId: string): Promise<Buffer> {
+    private async downloadMediaFromMessage(messageId: string, useCache: boolean): Promise<Buffer> {
         const data = await this.getMessage(messageId) as Record<string, unknown> | undefined;
         const message = data?.message ?? data?.raw_message ?? "";
         const segments = this.normalizeMessageSegments(message);
         const mediaInfo = this.extractMediaInfo(segments);
         if (!mediaInfo) {
             throw new Error(`消息 ${messageId} 中没有可下载媒体`);
+        }
+        if (useCache && this.mediaDownloader && (mediaInfo.type === "photo" || mediaInfo.type === "sticker") && mediaInfo.uniqueFileId) {
+            const image = await this.mediaDownloader.loadImage({
+                chatId: data?.group_id != null ? `onebot:group:${data.group_id}` : `onebot:private:${data?.user_id}`,
+                messageId, uniqueFileId: mediaInfo.uniqueFileId, mediaType: mediaInfo.type,
+                fileName: mediaInfo.fileName, mimeType: mediaInfo.mimeType,
+            }, () => this.downloadMediaInfo(mediaInfo));
+            return image.buffer;
         }
         return this.downloadMediaInfo(mediaInfo);
     }
@@ -982,8 +1037,16 @@ export class OneBotAdapter implements PlatformAdapter {
     }
 
     private async fetchRemoteMedia(url: string): Promise<Buffer> {
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error(`downloadMedia: HTTP ${resp.status} for ${url}`);
+        const resp = await fetch(url, qqImageUrl(url) ? { signal: AbortSignal.timeout(15_000) } : undefined);
+        if (!resp.ok) {
+            const message = `downloadMedia: HTTP ${resp.status}`;
+            if (qqImageUrl(url) && [400, 401, 403, 410].includes(resp.status)) {
+                if (resp.status !== 400 || /expired|过期/i.test(await resp.text())) {
+                    throw new ExpiredQqImage(message);
+                }
+            }
+            throw new Error(message);
+        }
         return Buffer.from(await resp.arrayBuffer());
     }
 

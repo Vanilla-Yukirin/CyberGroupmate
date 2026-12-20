@@ -95,7 +95,7 @@ function downloadMediaWithTimeout(downloadFn: DownloadFn, att: MediaAttachment):
         type: att.type,
         chatId: att.chatId,
         messageId: att.messageId,
-        uniqueFileId: att.uniqueFileId,
+        uniqueFileId: /^https?:/i.test(att.uniqueFileId) ? undefined : att.uniqueFileId,
         fileSize: att.fileSize,
         timeoutMs: MEDIA_DOWNLOAD_TIMEOUT_MS,
     };
@@ -120,6 +120,19 @@ function downloadMediaWithTimeout(downloadFn: DownloadFn, att: MediaAttachment):
         });
         throw err;
     });
+}
+
+async function loadImage(att: MediaAttachment, download: DownloadFn, cache?: MediaDownloader) {
+    const fetch = () => downloadMediaWithTimeout(download, att);
+    if (!cache) return { buffer: await fetch(), contentHash: undefined };
+    return cache.loadImage({
+        uniqueFileId: att.uniqueFileId,
+        mediaType: att.type,
+        mimeType: att.mimeType ?? (att.type === "sticker" ? "image/webp" : "image/jpeg"),
+        fileName: att.fileName,
+        chatId: att.chatId,
+        messageId: att.messageId,
+    }, fetch);
 }
 
 /**
@@ -432,6 +445,10 @@ export async function processMediaBatch(
         const shouldInline = isPathA && i < maxImages && downloadFn;
         const canDescribe = (isPathA || isPathB) && downloadFn;
 
+        // A fallback to text must not retry the same failed URL.
+        let source: Promise<Buffer> | undefined;
+        const readPhoto = () => source ??= loadImage(photo, downloadFn!, mediaDownloader).then(image => image.buffer);
+
         /** 带缓存的图片描述：先查缓存，miss 时下载+LLM 描述并写入缓存 */
         const describeWithCache = async (visionCfgs: LLMConfig[]): Promise<ProcessedMedia> => {
             // 缓存命中
@@ -441,7 +458,7 @@ export async function processMediaBatch(
                 return { index: photo.messageIndex, description: cached };
             }
             // 缓存未命中：下载 + 转码 + LLM 描述
-            const rawBuffer = await downloadMediaWithTimeout(downloadFn!, photo);
+            const rawBuffer = await readPhoto();
             const { buffer, mimeType } = await ensureSupportedFormat(rawBuffer, photo.mimeType ?? "image/jpeg");
             const desc = await describeImage(buffer, mimeType, visionCfgs);
             photoDescriptionCache.set(photo.uniqueFileId, desc);
@@ -451,8 +468,8 @@ export async function processMediaBatch(
         };
 
         if (shouldInline) {
-            // 路径 A: 内联 base64（不缓存，每次需要完整数据）
-            return downloadMediaWithTimeout(downloadFn!, photo)
+            // 路径 A: 从原图生成本轮内联数据
+            return readPhoto()
                 .then(rawBuffer => ensureSupportedFormat(rawBuffer, photo.mimeType ?? "image/jpeg"))
                 .then(({ buffer, mimeType }) => ({
                     index: photo.messageIndex,
@@ -460,11 +477,11 @@ export async function processMediaBatch(
                     mimeType,
                 } as ProcessedMedia))
                 .catch(err => {
-                    log.warn("路径 A 下载/转码失败，降级为描述", { fileId: photo.fileId, error: String(err) });
+                    log.warn("路径 A 下载/转码失败，降级为描述", { messageId: photo.messageId, error: String(err) });
                     if (canDescribe) {
                         const visionCfgs = isPathA ? dedupConfigs([llmConfig, ...(visionLlmConfigs ?? [])]) : visionLlmConfigs!;
                         return describeWithCache(visionCfgs).catch(err2 => {
-                            log.warn("降级描述也失败", { fileId: photo.fileId, error: String(err2) });
+                            log.warn("降级描述也失败", { messageId: photo.messageId, error: String(err2) });
                             return { index: photo.messageIndex, description: "[📷 图片（加载失败）]" } as ProcessedMedia;
                         });
                     }
@@ -476,7 +493,7 @@ export async function processMediaBatch(
             // 路径 A 溢出 或 路径 B: 调用 vision LLM 描述（带缓存）
             const visionCfgs = isPathA ? dedupConfigs([llmConfig, ...(visionLlmConfigs ?? [])]) : visionLlmConfigs!;
             return describeWithCache(visionCfgs).catch(err => {
-                log.warn("Vision 描述失败，使用占位符", { fileId: photo.fileId, error: String(err) });
+                log.warn("Vision 描述失败，使用占位符", { messageId: photo.messageId, error: String(err) });
                 return { index: photo.messageIndex, description: "[📷 图片（加载失败）]" } as ProcessedMedia;
             });
         }
@@ -507,7 +524,9 @@ export async function processMediaBatch(
                 pm.filePath = existing;
                 continue;
             }
-            // 对有 base64Data 的 (路径A) 直接从 base64 保存
+            // Photos and stickers were cached before vision. Do not reinsert an evicted image.
+            if (att.type === "photo" || att.type === "sticker") continue;
+            // 对有 base64Data 的图片文档直接从 base64 保存
             if (pm.base64Data) {
                 const buf = Buffer.from(pm.base64Data, "base64");
                 const saved = mediaDownloader.saveMedia(buf, {
@@ -650,7 +669,7 @@ export async function processMediaBatch(
                         : `[📎 ${typeLabelText(att.type)} ${(buffer.length / 1024 / 1024).toFixed(1)}MB，超过 ${formatSizeLimit(mediaDownloader.getMaxFileSize())} 自动下载限制，请手动调用 downloadMedia 下载]`,
                 });
             } catch (err) {
-                log.warn("download-only 媒体下载失败", { fileId: att.fileId, type: att.type, error: String(err) });
+                log.warn("download-only 媒体下载失败", { messageId: att.messageId, type: att.type, error: String(err) });
                 results.push({
                     index: att.messageIndex,
                     description: typeLabel(att.type),
@@ -773,21 +792,7 @@ async function processSingleSticker(
 
     // vision_each 或 vision_cache miss: 下载+识别
     try {
-        const rawBuffer = await downloadMediaWithTimeout(downloadFn, sticker);
-
-        // 保存贴纸原始文件到磁盘（用于后续发送）
-        let savedSticker: ReturnType<MediaDownloader["saveMedia"]> | null = null;
-        if (mediaDownloader) {
-            savedSticker = mediaDownloader.saveMedia(Buffer.from(rawBuffer), {
-                chatId: sticker.chatId,
-                messageId: sticker.messageId,
-                uniqueFileId: sticker.uniqueFileId,
-                mediaType: "sticker",
-                mimeType: sticker.mimeType ?? "image/webp",
-                fileName: sticker.fileName,
-            });
-        }
-        const contentHash = savedSticker?.contentHash;
+        const { buffer: rawBuffer, contentHash } = await loadImage(sticker, downloadFn, mediaDownloader);
 
         if (mode === "vision_cache" && stickerCache && contentHash) {
             stickerCache.linkStickerContent?.(sticker.uniqueFileId, contentHash);

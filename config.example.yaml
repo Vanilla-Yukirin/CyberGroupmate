@@ -161,7 +161,10 @@ llm_routing:
 #   animated_sticker_frames: 3
 #   # 聊天媒体/文件自动下载到 workspace/Downloads/ 的大小上限 (MB) (20)
 #   max_media_download_size: 20
-#   # 已下载媒体文件的保留天数，超期自动清理 (3)
+#   # 普通照片按保存时间清理，达到容量上限优先移除最早的照片
+#   photo_retention_days: 30
+#   photo_cache_max_mb: 2048
+#   # 其他下载文件保留天数（不含长期保留的贴纸）
 #   media_retention_days: 3
 
 # ─── 人格设置 ───

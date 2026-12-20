@@ -375,7 +375,10 @@ export interface VisionConfig {
     stickerMode?: "vision_each" | "vision_cache" | "emoji_only";
     /** 媒体下载文件大小上限 (MB)。默认 20 */
     maxMediaDownloadSize?: number;
-    /** 媒体文件保留天数。默认 3 */
+    /** 普通照片按写入时间保留，默认 30 天，合计不超过 2048 MiB */
+    photoRetentionDays?: number;
+    photoCacheMaxMb?: number;
+    /** 其他非贴纸媒体保留天数。默认 3 */
     mediaRetentionDays?: number;
     /** Sticker 发送模式：允许发送所有 / 仅允许指定 / 不允许。默认 "allow_all" */
     stickerSendingMode?: "allow_all" | "allow_listed" | "disallow_all";
@@ -1212,6 +1215,8 @@ function parseVisionConfig(fileConfig: Record<string, unknown>): VisionConfig | 
         maxImagesPerContext: raw.max_images_per_context != null ? num(raw.max_images_per_context, 3) : undefined,
         stickerMode: (str(raw.sticker_mode) as VisionConfig["stickerMode"]) ?? undefined,
         maxMediaDownloadSize: raw.max_media_download_size != null ? num(raw.max_media_download_size, 20) : undefined,
+        photoRetentionDays: raw.photo_retention_days != null ? num(raw.photo_retention_days, 30) : undefined,
+        photoCacheMaxMb: raw.photo_cache_max_mb != null ? num(raw.photo_cache_max_mb, 2048) : undefined,
         mediaRetentionDays: raw.media_retention_days != null ? num(raw.media_retention_days, 3) : undefined,
         stickerSendingMode: (str(raw.sticker_sending_mode) as VisionConfig["stickerSendingMode"]) ?? undefined,
         newStickerDefault: (str(raw.new_sticker_default) as VisionConfig["newStickerDefault"]) ?? undefined,
@@ -1734,6 +1739,8 @@ export function serializeConfigToObject(config: AppConfig): Record<string, unkno
         if (config.vision.maxImagesPerContext != null) v.max_images_per_context = config.vision.maxImagesPerContext;
         if (config.vision.stickerMode != null) v.sticker_mode = config.vision.stickerMode;
         if (config.vision.maxMediaDownloadSize != null) v.max_media_download_size = config.vision.maxMediaDownloadSize;
+        if (config.vision.photoRetentionDays != null) v.photo_retention_days = config.vision.photoRetentionDays;
+        if (config.vision.photoCacheMaxMb != null) v.photo_cache_max_mb = config.vision.photoCacheMaxMb;
         if (config.vision.mediaRetentionDays != null) v.media_retention_days = config.vision.mediaRetentionDays;
         if (config.vision.stickerSendingMode != null) v.sticker_sending_mode = config.vision.stickerSendingMode;
         if (config.vision.newStickerDefault != null) v.new_sticker_default = config.vision.newStickerDefault;

@@ -31,6 +31,51 @@ async function waitForAsyncHandlers(): Promise<void> {
 }
 
 describe("OneBotAdapter", () => {
+    it("refreshes an expired QQ link once, matching the original message, chat and attachment", async t => {
+        const adapter = new OneBotAdapter(makeConfig(), makeNC());
+        const uid = "A".repeat(32);
+        const url = (id: string, version: string) => `https://multimedia.nt.qq.com.cn/download?fileid=${id}&rkey=${version}`;
+        const original = url("target", "old");
+        const refreshed = url("target", "new");
+        const message = [
+            { type: "image", data: { file: "B".repeat(32) + ".png", url: url("other", "new") } },
+            { type: "image", data: { file: uid.toLowerCase() + ".jpg", url: refreshed } },
+        ];
+        let group = 42, lookups = 0, status = 400, retryStatus = 200;
+        Object.assign(adapter, {
+            ws: { readyState: 1 },
+            async callAction(action: string, params: unknown) {
+                assert.equal(action, "get_msg");
+                assert.deepEqual(params, { message_id: -17 });
+                lookups++;
+                return { message_id: -17, group_id: group, message };
+            },
+        });
+        const requests: string[] = [];
+        t.mock.method(globalThis, "fetch", async (input: string) => {
+            requests.push(input);
+            return input === refreshed ? new Response("ok", { status: retryStatus }) : new Response("expired", { status });
+        });
+        const read = (ref = original) => adapter.handleCall("onebot.downloadMedia", [ref, "onebot:group:42", "-17", uid]);
+        await read();
+        assert.deepEqual(requests.splice(0), [original, refreshed]);
+        retryStatus = 403;
+        await assert.rejects(read(), /HTTP 403/);
+        assert.deepEqual(requests.splice(0), [original, refreshed]);
+        group = 43;
+        await assert.rejects(read(), /different QQ/);
+        group = 42;
+        message[1].data.url = original;
+        await assert.rejects(read(), /no refreshed/);
+        message[1].data = { file: "C".repeat(32) + ".jpg", url: refreshed };
+        await assert.rejects(read(), /no refreshed/);
+        assert.deepEqual(requests.splice(0), [original, original, original]);
+        await assert.rejects(read("https://example.org/download"), /HTTP 400/);
+        status = 500;
+        await assert.rejects(read(), /HTTP 500/);
+        assert.equal(lookups, 5);
+    });
+
     it("should normalize array at segments into readable mentions and direct attention", async () => {
         const nc = makeNC();
         const events = captureEvents(nc);

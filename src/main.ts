@@ -354,7 +354,9 @@ async function main(): Promise<void> {
     // 共享 MediaDownloader 实例（用于 sendSticker、Dashboard 等）
     const { MediaDownloader } = await import("./core/media-downloader.js");
     const sharedMediaDownloader = new MediaDownloader({
-        retentionDays: appConfig.vision?.mediaRetentionDays ?? 3,
+        retentionDays: appConfig.vision?.mediaRetentionDays,
+        photoRetentionDays: appConfig.vision?.photoRetentionDays ?? 30,
+        maxPhotoCacheBytes: (appConfig.vision?.photoCacheMaxMb ?? 2048) * 1024 ** 2,
         maxFileSize: (appConfig.vision?.maxMediaDownloadSize ?? 20) * 1024 * 1024,
     });
 

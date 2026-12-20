@@ -1429,6 +1429,7 @@ export class CodeActExecutor {
                             llmConfig: resolveComponentProfiles("session")[0] ?? undefined,
                             visionLlmConfig: this.visionLlmConfig,
                             downloadFn: this.downloadFn,
+                            mediaDownloader: this.mediaDownloader,
                             chatId: this.chatId,
                         });
                     }
@@ -1576,6 +1577,7 @@ export class CodeActExecutor {
                                 llmConfig: resolveComponentProfiles("session")[0] ?? undefined,
                                 visionLlmConfig: this.visionLlmConfig,
                                 downloadFn: this.downloadFn,
+                                mediaDownloader: this.mediaDownloader,
                                 chatId: this.chatId,
                             });
                         }

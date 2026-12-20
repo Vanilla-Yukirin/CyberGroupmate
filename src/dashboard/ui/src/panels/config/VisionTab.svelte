@@ -62,7 +62,27 @@
     /></label
   >
   <label class="cfg-field"
-    ><span class="cfg-label">媒体保留天数</span>
+    ><span class="cfg-label">照片保留天数</span>
+    <input
+      type="number"
+      min="1"
+      class="input input-xs input-bordered w-full"
+      bind:value={config.vision.photoRetentionDays}
+      placeholder="30"
+    /></label
+  >
+  <label class="cfg-field"
+    ><span class="cfg-label">照片缓存上限 (MiB)</span>
+    <input
+      type="number"
+      min="1"
+      class="input input-xs input-bordered w-full"
+      bind:value={config.vision.photoCacheMaxMb}
+      placeholder="2048"
+    /></label
+  >
+  <label class="cfg-field"
+    ><span class="cfg-label">其他媒体保留天数（不含贴纸）</span>
     <input
       type="number"
       class="input input-xs input-bordered w-full"

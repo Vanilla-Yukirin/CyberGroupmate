@@ -488,13 +488,14 @@ function buildReplyTag(m: RawMessage): string {
  * 4. 媒体类型标签 fallback（如 [📷 图片]）
  */
 export async function resolveReplyText(
-    origMsg: { text?: string; mediaType?: string; mediaInfo?: string },
+    origMsg: { text?: string; mediaType?: string; mediaInfo?: string; messageId?: string },
     deps?: {
         stickerCache?: StickerCache;
         visionConfig?: VisionConfig;
         llmConfig?: LLMConfig;
         visionLlmConfig?: LLMConfig | LLMConfig[];
         downloadFn?: DownloadFn;
+        mediaDownloader?: MediaDownloader;
         chatId?: string;
     },
 ): Promise<string | undefined> {
@@ -544,6 +545,7 @@ export async function resolveReplyText(
                 fileSize: info.fileSize as number | undefined,
                 messageIndex: 0,
                 chatId: deps.chatId,
+                messageId: origMsg.messageId,
             };
             const processed = await processMediaBatch(
                 [attachment],
@@ -552,6 +554,7 @@ export async function resolveReplyText(
                 Array.isArray(deps.visionLlmConfig) ? deps.visionLlmConfig : deps.visionLlmConfig ? [deps.visionLlmConfig] : undefined,
                 deps.downloadFn,
                 deps.stickerCache,
+                deps.mediaDownloader,
             );
             if (processed.length > 0) {
                 const pm = processed[0];

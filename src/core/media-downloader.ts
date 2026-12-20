@@ -4,7 +4,7 @@
  * 负责：
  * - 将下载的媒体 Buffer 按类型保存到 workspace/Downloads/
  * - 按 uniqueFileId 去重（已存在则跳过）；贴纸额外按文件内容去重
- * - 3 天（可配）自动清理过期文件
+ * - 普通照片默认保留 30 天，按容量淘汰旧照片，贴纸长期保留
  *
  * 目录结构：
  *   workspace/Downloads/
@@ -50,10 +50,18 @@ export interface MediaSaveOptions {
     fileName?: string;
 }
 
+interface CachedImage {
+    buffer: Buffer;
+    contentHash?: string;
+}
+
 export interface MediaDownloaderConfig {
     /** 下载根目录。默认 "workspace/Downloads"，会被 resolve 为绝对路径 */
     downloadDir?: string;
-    /** 文件保留天数。默认 3 */
+    /** 普通照片的保留天数和总容量，默认 30 天、2 GiB */
+    photoRetentionDays?: number;
+    maxPhotoCacheBytes?: number;
+    /** 其他非贴纸文件的保留天数。默认 3 */
     retentionDays?: number;
     /** 文件大小上限 (bytes)。默认 20MB */
     maxFileSize?: number;
@@ -63,6 +71,8 @@ export interface MediaDownloaderConfig {
 
 const DEFAULT_DOWNLOAD_DIR = "workspace/Downloads";
 const DEFAULT_RETENTION_DAYS = 3;
+const DEFAULT_PHOTO_DAYS = 30;
+const DEFAULT_PHOTO_BYTES = 2 * 1024 ** 3;
 const DEFAULT_MAX_FILE_SIZE = 20 * 1024 * 1024; // 20MB
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
@@ -85,7 +95,7 @@ function resolveExt(mimeType?: string, fileName?: string): string {
     // 1. 优先从原始文件名提取扩展名
     if (fileName) {
         const dotIdx = fileName.lastIndexOf(".");
-        if (dotIdx > 0) {
+        if (dotIdx > 0 && /^\.[a-z0-9]{1,16}$/i.test(fileName.slice(dotIdx))) {
             return fileName.slice(dotIdx).toLowerCase();
         }
     }
@@ -123,6 +133,11 @@ export class MediaDownloader {
     private readonly manifestPath: string;
     private readonly retentionDays: number;
     private readonly maxFileSize: number;
+    private readonly photoRetentionDays: number;
+    private readonly maxPhotoCacheBytes: number;
+    private readonly photos = new Map<string, { size: number; mtimeMs: number }>();
+    private photoBytes = 0;
+    private readonly pendingImages = new Map<string, Promise<CachedImage>>();
     private cleanupTimer: ReturnType<typeof setInterval> | null = null;
     /** uniqueFileId → absolute path 索引 (内存) */
     private readonly pathIndex = new Map<string, string>();
@@ -138,6 +153,10 @@ export class MediaDownloader {
         this.manifestPath = path.join(this.downloadDir, "_manifest.json");
         this.retentionDays = config?.retentionDays ?? DEFAULT_RETENTION_DAYS;
         this.maxFileSize = config?.maxFileSize ?? DEFAULT_MAX_FILE_SIZE;
+        const days = config?.photoRetentionDays ?? config?.retentionDays ?? DEFAULT_PHOTO_DAYS;
+        this.photoRetentionDays = Number.isFinite(days) && days > 0 ? days : DEFAULT_PHOTO_DAYS;
+        const capacity = config?.maxPhotoCacheBytes ?? DEFAULT_PHOTO_BYTES;
+        this.maxPhotoCacheBytes = Number.isSafeInteger(capacity) && capacity > 0 ? capacity : DEFAULT_PHOTO_BYTES;
 
         // 确保目录存在
         for (const cat of ["photos", "videos", "stickers", "documents", "other"] as MediaCategory[]) {
@@ -177,6 +196,47 @@ export class MediaDownloader {
         return this.pathIndex.get(uniqueFileId) ?? null;
     }
 
+    /** Coalesce the entire read → fetch → save operation, never a rejected result. */
+    async loadImage(opts: MediaSaveOptions, fetchImage: () => Promise<Buffer>): Promise<CachedImage> {
+        const key = opts.uniqueFileId;
+        if (!key || (opts.mediaType !== "photo" && opts.mediaType !== "sticker")) {
+            return { buffer: await fetchImage() };
+        }
+        const inflight = this.pendingImages.get(key);
+        if (inflight) return inflight;
+        const pending = this.loadOrFetchImage(opts, fetchImage);
+        this.pendingImages.set(key, pending);
+        try {
+            return await pending;
+        } finally {
+            this.pendingImages.delete(key);
+        }
+    }
+
+    private async loadOrFetchImage(opts: MediaSaveOptions, fetchImage: () => Promise<Buffer>): Promise<CachedImage> {
+        const key = opts.uniqueFileId;
+        const file = this.pathIndex.get(key);
+        if (file && ["photos", "stickers"].some(cat => path.dirname(file) === path.join(this.downloadDir, cat))) {
+            try {
+                const stat = fs.lstatSync(file);
+                if (stat.isFile() && stat.size > 0 && stat.size <= this.maxFileSize &&
+                    (isStickerPath(file) || stat.mtimeMs >= this.photoCutoff())) {
+                    const buffer = await fs.promises.readFile(file, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+                    if (buffer.length === stat.size) {
+                        log.debug("Image cache hit", { messageId: opts.messageId, bytes: buffer.length });
+                        return { buffer, contentHash: opts.mediaType === "sticker" ? sha256(buffer) : undefined };
+                    }
+                }
+            } catch { /* stale index or a file removed during eviction */ }
+            this.pathIndex.delete(key);
+            this.stickerAliasContentHashes.delete(key);
+        }
+        const buffer = await fetchImage();
+        if (!buffer.length) throw new Error("Empty image download");
+        const saved = this.saveMedia(buffer, opts);
+        return { buffer, contentHash: saved?.contentHash };
+    }
+
     /**
      * 保存媒体文件到磁盘
      *
@@ -194,6 +254,7 @@ export class MediaDownloader {
         }
 
         const category = categorize(opts.mediaType);
+        if (category === "photos" && buffer.length > this.maxPhotoCacheBytes) return null;
         const contentHash = category === "stickers" ? sha256(buffer) : undefined;
 
         // 去重
@@ -246,15 +307,28 @@ export class MediaDownloader {
         }
 
         const ext = resolveExt(opts.mimeType, opts.fileName);
-        const chatId = (opts.chatId ?? "unknown").replace(/:/g, "_");
-        const msgId = opts.messageId ?? "0";
+        const chatId = (opts.chatId ?? "unknown").replace(/[:/\\]/g, "_");
+        const msgId = (opts.messageId ?? "0").replace(/[/\\]/g, "_");
         // 清理 uniqueFileId 中的非法文件名字符
         const safeUniqueId = opts.uniqueFileId.replace(/[^a-zA-Z0-9_-]/g, "_");
         const fileName = `${chatId}_${msgId}_${safeUniqueId}${ext}`;
         const filePath = path.join(this.downloadDir, category, fileName);
 
         try {
-            fs.writeFileSync(filePath, buffer);
+            const fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW);
+            try {
+                fs.writeFileSync(fd, buffer);
+            } finally {
+                fs.closeSync(fd);
+            }
+            if (category === "photos") {
+                this.trackPhoto(filePath, fs.statSync(filePath));
+                this.trimPhotos();
+                if (!this.photos.has(filePath)) {
+                    this.saveManifest();
+                    return null;
+                }
+            }
             this.pathIndex.set(opts.uniqueFileId, filePath);
             if (contentHash) {
                 this.stickerContentIndex.set(contentHash, filePath);
@@ -305,41 +379,64 @@ export class MediaDownloader {
         }
     }
 
-    /**
-     * 清理超过保留期的文件
-     */
-    cleanupExpired(): void {
-        const cutoffMs = Date.now() - this.retentionDays * 24 * 60 * 60 * 1000;
-        let removed = 0;
+    private photoCutoff(): number {
+        return Date.now() - this.photoRetentionDays * 86_400_000;
+    }
 
-        // 贴纸文件永久保留，不参与清理
+    private trackPhoto(file: string, stat: fs.Stats): void {
+        this.photoBytes += stat.size - (this.photos.get(file)?.size ?? 0);
+        this.photos.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
+    }
+
+    private evict(file: string): boolean {
+        try {
+            fs.unlinkSync(file);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+        }
+        this.photoBytes -= this.photos.get(file)?.size ?? 0;
+        this.photos.delete(file);
+        for (const [key, value] of this.pathIndex) {
+            if (value === file) this.pathIndex.delete(key);
+        }
+        return true;
+    }
+
+    private trimPhotos(): number {
+        if (this.photoBytes <= this.maxPhotoCacheBytes) return 0;
+        let removed = 0;
+        const oldest = [...this.photos].sort((a, b) => a[1].mtimeMs - b[1].mtimeMs);
+        for (const [file] of oldest) {
+            if (this.photoBytes <= this.maxPhotoCacheBytes) break;
+            if (this.evict(file)) removed++;
+        }
+        return removed;
+    }
+
+    /** Reconcile with disk at startup and periodically. Stickers are not evicted. */
+    cleanupExpired(): void {
+        this.photos.clear();
+        this.photoBytes = 0;
+        let removed = 0;
         for (const cat of ["photos", "videos", "documents", "other"]) {
             const dir = path.join(this.downloadDir, cat);
+            const cutoff = cat === "photos" ? this.photoCutoff() : Date.now() - this.retentionDays * 86_400_000;
             try {
-                const files = fs.readdirSync(dir);
-                for (const file of files) {
+                for (const file of fs.readdirSync(dir)) {
                     const filePath = path.join(dir, file);
                     try {
-                        const stat = fs.statSync(filePath);
-                        if (stat.isFile() && stat.mtimeMs < cutoffMs) {
-                            fs.unlinkSync(filePath);
-                            removed++;
-                            // 从索引中移除
-                            for (const [key, val] of this.pathIndex.entries()) {
-                                if (val === filePath) {
-                                    this.pathIndex.delete(key);
-                                    break;
-                                }
-                            }
-                        }
-                    } catch { /* skip individual files */ }
+                        const stat = fs.lstatSync(filePath);
+                        if (!stat.isFile()) continue;
+                        if (stat.mtimeMs < cutoff && this.evict(filePath)) removed++;
+                        else if (cat === "photos") this.trackPhoto(filePath, stat);
+                    } catch { /* file changed during cleanup */ }
                 }
             } catch { /* dir might not exist yet */ }
         }
-
+        removed += this.trimPhotos();
         if (removed > 0) {
             this.saveManifest();
-            log.info("cleanupExpired: 已清理过期文件", { removed, retentionDays: this.retentionDays });
+            log.info("cleanupExpired: 已清理过期或超限文件", { removed, photoBytes: this.photoBytes });
         }
     }
 
@@ -420,8 +517,10 @@ export class MediaDownloader {
                     const dotIndex = file.lastIndexOf(".");
                     const base = dotIndex > 0 ? file.slice(0, dotIndex) : file;
                     const parts = base.split("_");
-                    if (parts.length >= 4) {
-                        const uniqueFileId = parts.slice(3).join("_");
+                    // onebot:group:<id> becomes onebot_group_<id> in the filename.
+                    const start = /^onebot_(group|private)_\d+_-?\d+_/.test(base) ? 4 : 3;
+                    if (parts.length > start) {
+                        const uniqueFileId = parts.slice(start).join("_");
                         if (!this.pathIndex.has(uniqueFileId)) {
                             this.pathIndex.set(uniqueFileId, path.join(dir, file));
                             added++;
