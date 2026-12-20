@@ -5,6 +5,7 @@
  * 每个模块的实现细节在各自的文件中，这里只负责编排。
  */
 
+import type { OneBotReceipt } from "./onebot-receipt.js";
 import { installRuntime } from "./modules/runtime/index.js";
 import { installSkills } from "./modules/skills/index.js";
 import { createTelegramClientProxy } from "./modules/telegram/index.js";
@@ -26,6 +27,7 @@ export interface CapabilityRegistryEnv {
     killTask: (name: string) => void;
     listTasks: () => string[];
     callHost: (method: string, args?: unknown[]) => Promise<unknown>;
+    sendOneBot?: (method: string, args: unknown[], receipt: OneBotReceipt) => Promise<unknown>;
 }
 
 // ─── 内部状态（跨 executeCode 持久化，不暴露给 LLM） ───

@@ -1381,11 +1381,12 @@ export class CodeActExecutor {
                 this.pendingMessageEmitter.on("pending-message", listener);
                 return () => this.pendingMessageEmitter.off("pending-message", listener);
             },
-            waitForChange: (sinceVersion, timeoutMs) => this.waitForPendingMessageChange(sinceVersion, timeoutMs),
+            waitForChange: (sinceVersion, timeoutMs, signal) => this.waitForPendingMessageChange(sinceVersion, timeoutMs, signal),
         };
     }
 
-    private waitForPendingMessageChange(sinceVersion: number, timeoutMs: number): Promise<boolean> {
+    private waitForPendingMessageChange(sinceVersion: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+        signal?.throwIfAborted();
         if (this.pendingMessageVersion !== sinceVersion) return Promise.resolve(true);
         if (timeoutMs <= 0) return Promise.resolve(false);
 
@@ -1393,6 +1394,7 @@ export class CodeActExecutor {
             let settled = false;
             const cleanup = () => {
                 this.pendingMessageEmitter.off("pending-message", onPendingMessage);
+                signal?.removeEventListener("abort", onPendingMessage);
                 clearTimeout(timer);
             };
             const finish = (changed: boolean) => {
@@ -1405,6 +1407,7 @@ export class CodeActExecutor {
             const timer = setTimeout(() => finish(false), timeoutMs);
             if (timer.unref) timer.unref();
             this.pendingMessageEmitter.on("pending-message", onPendingMessage);
+            signal?.addEventListener("abort", onPendingMessage, { once: true });
         });
     }
 

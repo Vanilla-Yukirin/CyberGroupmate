@@ -544,6 +544,33 @@ throw new Error("__CGM_SEND_INTERRUPTED__" + JSON.stringify({
         assert.ok(!out.includes("__SANDBOX_DONE_"), `sentinel leaked into read(): ${JSON.stringify(out)}`);
     });
 
+    it("retains a late OneBot receipt without attributing it to another execution", { timeout: 20_000 }, async () => {
+        const sb = await makeSandbox();
+        const started = Promise.withResolvers<void>();
+        const ack = Promise.withResolvers<{ message_id: number }>();
+        sb.setHostCallHandler(async method => {
+            if (method === "mcp.list") return [];
+            assert.equal(method, "onebot.sendText");
+            started.resolve();
+            return ack.promise;
+        });
+        const active: unknown[] = [];
+        sb.on("notify", event => {
+            if (event.type === "system.agent_message_sent") active.push(event);
+        });
+        const late = new Promise<Record<string, unknown>>(resolve => sb.once("late_receipt", resolve));
+        await sb.execute('__setPlatform("onebot")');
+        const result = sb.execute('await onebot.sendText("group:42", "example")', 5000).catch(error => error);
+        await started.promise;
+        await sb.stop();
+        await result;
+        ack.resolve({ message_id: -7 });
+        const event = await late;
+        assert.equal(event.messageId, -7);
+        assert.equal(event.text, "example");
+        assert.deepEqual(active, []);
+    });
+
     it("late host_call result after worker stdin closes never crashes the host", async () => {
         const sb = await makeSandbox();
         const internals = sb as unknown as {

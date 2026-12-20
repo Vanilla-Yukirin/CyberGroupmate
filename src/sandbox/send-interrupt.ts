@@ -4,7 +4,7 @@ export interface PendingMessageSignal {
     getVersion(): number;
     getPendingCount(): number;
     onChange(listener: () => void): () => void;
-    waitForChange(sinceVersion: number, timeoutMs: number): Promise<boolean>;
+    waitForChange(sinceVersion: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
 }
 
 export interface InterruptedSendPayload {

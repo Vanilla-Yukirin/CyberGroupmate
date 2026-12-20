@@ -32,6 +32,7 @@ import { setRuntimeCallbacks } from "./modules/runtime/index.js";
 import { installShell, setShellCallbacks } from "./modules/shell/index.js";
 import { getSkillListEntries, loadAllSkills, reloadAllSkills, installDepsRuntime, type LoadedSkill } from "./skill-loader.js";
 import { NOTEBOOK_RESERVED_NAMES, transformNotebookCode } from "./notebook-scope.js";
+import type { OneBotReceipt } from "./onebot-receipt.js";
 import { configureLogger } from "../core/logger.js";
 
 // ─── 全局 Skills 缓存（Worker 启动时加载一次） ───
@@ -130,6 +131,8 @@ interface PrintMessage {
 /** Worker → Host: 请求 Host 端执行方法 */
 interface HostCallMessage {
     type: "host_call";
+    executionId?: string;
+    receipt?: OneBotReceipt;
     id: string;
     method: string;
     args: unknown[];
@@ -414,11 +417,11 @@ function requestInput(prompt: string): Promise<string> {
     });
 }
 
-function callHost(method: string, args: unknown[] = []): Promise<unknown> {
+function callHost(method: string, args: unknown[] = [], executionId?: string, receipt?: OneBotReceipt): Promise<unknown> {
     return new Promise((resolve, reject) => {
         const id = `host_${++hostCallCounter}`;
         pendingHostCalls.set(id, { resolve, reject });
-        sendToHost({ type: "host_call", id, method, args });
+        sendToHost({ type: "host_call", id, executionId, method, args, receipt });
     });
 }
 
@@ -521,7 +524,7 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
         // 通过 execGuardId 标记当前执行，结束后使旧 guard 失效，阻止逃逸调用。
         activeExecGuard = execGuardId;
 
-        const guardedCallHost = (method: string, args?: unknown[]) => {
+        const guardedCallHost = (method: string, args?: unknown[], receipt?: OneBotReceipt) => {
             if (activeExecGuard !== execGuardId) {
                 // 逃逸调用：当前 executeCode 已结束，拒绝 host call
                 printToHost(`[⚠ 逃逸调用已拦截] ${method} — 代码执行已结束，该调用来自未被 await 的异步函数`);
@@ -529,7 +532,7 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
                     `Stale async call blocked: ${method}. 代码执行已结束，请确保所有异步函数都使用 await 调用。`
                 ));
             }
-            return callHost(method, args);
+            return callHost(method, args, id, receipt);
         };
 
         const guardedNotifyHost = (event: Record<string, unknown>) => {
@@ -550,6 +553,7 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
             killTask: (name) => bgManager.killTask(name),
             listTasks: () => bgManager.listNames(),
             callHost: guardedCallHost,
+            sendOneBot: guardedCallHost,
         }) as {
             runtime: unknown;
             skills: unknown;

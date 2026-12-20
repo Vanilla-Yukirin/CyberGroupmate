@@ -382,9 +382,11 @@ async function main(): Promise<void> {
         hostOnlyKeys: currentEnvPlan.managedKeys.filter((k) => !(k in currentEnvPlan.sandboxVisible)),
         onAcquire: (sandbox, chatId) => {
             // 每个新建的 sandbox 实例注册 host call handler
-            sandbox.on("notify", (event: Record<string, unknown>) => {
+            const publish = (event: Record<string, unknown>) => {
                 nc.push(event as { type: string;[key: string]: unknown });
-            });
+            };
+            sandbox.on("notify", publish);
+            sandbox.on("late_receipt", publish);
             // shell.runBackground() 完成 / 空闲 / 硬超时 → 直达原 Subagent 续接任务
             sandbox.on("shell_wake", (event: ShellWakeEvent) => {
                 enqueueShellWakeDirectTask(chatId, event);

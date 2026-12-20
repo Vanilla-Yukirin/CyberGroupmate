@@ -7,6 +7,7 @@
  * - 所有 onebot.* / qq.* 方法的 callHost 转发
  */
 
+import { oneBotSentEvent, type OneBotReceipt } from "../../onebot-receipt.js";
 import type { CapabilityRegistryEnv } from "../../capability-registry.js";
 import { resolve as pathResolve } from "node:path";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -189,6 +190,15 @@ export function createOneBotClientProxy(
     deduplicateSentMessages = true,
     bannedWords: string[] = DEFAULT_BANNED_WORDS,
 ) {
+    // The host publishes the acknowledgement even if this worker exits mid-send.
+    // Standalone proxies without IPC retain the same notification contract.
+    async function send(method: string, args: unknown[], receipt: OneBotReceipt) {
+        if (env.sendOneBot) return env.sendOneBot(method, args, receipt);
+        const result = await env.callHost(method, args);
+        env.notifyHost(oneBotSentEvent(receipt, result));
+        return result;
+    }
+
     /**
      * 将可能的工作区相对路径解析为绝对路径。
      */
@@ -288,21 +298,14 @@ export function createOneBotClientProxy(
                 });
                 return null;
             }
-            const sent = await env.callHost("onebot.sendMessage", [chatId, message, opts]);
-            recordSentIfDedupEnabled(String(chatId), dedupText);
-            env.emitOutput(formatOneBotAck("[QQ] sendMessage ok", sent));
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
+            const sent = await send("onebot.sendMessage", [chatId, message, opts], {
                 chatId: String(chatId),
-                messageId: typeof sent === "object" && sent && "message_id" in sent ? (sent as { message_id?: unknown }).message_id : undefined,
                 text: dedupText,
                 replyToMessageId: opts?.replyTo,
-                mentions: readMessageMentions((sent as { mentions?: unknown } | null)?.mentions),
-                senderUserId: (sent as { senderUserId?: string } | null)?.senderUserId,
                 messageSegments: Array.isArray(message) ? message : undefined,
-                timestamp: Date.now(),
             });
+            recordSentIfDedupEnabled(String(chatId), dedupText);
+            env.emitOutput(formatOneBotAck("[QQ] sendMessage ok", sent));
             return sent;
         },
 
@@ -340,20 +343,13 @@ export function createOneBotClientProxy(
                 });
                 return null;
             }
-            const sent = await env.callHost("onebot.sendAt", [chatId, qqs, text, opts]);
-            recordSentIfDedupEnabled(String(chatId), dedupText);
-            env.emitOutput(formatOneBotAck("[QQ] sendAt ok", sent));
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
+            const sent = await send("onebot.sendAt", [chatId, qqs, text, opts], {
                 chatId: String(chatId),
-                messageId: typeof sent === "object" && sent && "message_id" in sent ? (sent as { message_id?: unknown }).message_id : undefined,
                 text: dedupText,
                 replyToMessageId: opts?.replyTo,
-                mentions: readMessageMentions((sent as { mentions?: unknown } | null)?.mentions),
-                senderUserId: (sent as { senderUserId?: string } | null)?.senderUserId,
-                timestamp: Date.now(),
             });
+            recordSentIfDedupEnabled(String(chatId), dedupText);
+            env.emitOutput(formatOneBotAck("[QQ] sendAt ok", sent));
             return sent;
         },
 
@@ -388,20 +384,13 @@ export function createOneBotClientProxy(
                 });
                 return null;
             }
-            const sent = await env.callHost("onebot.sendText", [chatId, text, opts]);
-            recordSentIfDedupEnabled(String(chatId), dedupText);
-            env.emitOutput(formatOneBotAck("[QQ] sendText ok", sent));
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
+            const sent = await send("onebot.sendText", [chatId, text, opts], {
                 chatId: String(chatId),
-                messageId: typeof sent === "object" && sent && "message_id" in sent ? (sent as { message_id?: unknown }).message_id : undefined,
                 text: dedupText,
                 replyToMessageId: opts?.replyTo,
-                mentions: readMessageMentions((sent as { mentions?: unknown } | null)?.mentions),
-                senderUserId: (sent as { senderUserId?: string } | null)?.senderUserId,
-                timestamp: Date.now(),
             });
+            recordSentIfDedupEnabled(String(chatId), dedupText);
+            env.emitOutput(formatOneBotAck("[QQ] sendText ok", sent));
             return sent;
         },
         sendMedia: async (chatId: string, media: unknown, opts?: { replyTo?: string | number; caption?: string }) => {
@@ -435,17 +424,12 @@ export function createOneBotClientProxy(
                 processedMedia = { ...m, file: resolveLocalFile(m.file) };
             }
 
-            const sent = await env.callHost("onebot.sendMedia", [chatId, processedMedia, opts]);
+            const sent = await send("onebot.sendMedia", [chatId, processedMedia, opts], {
+                chatId: String(chatId),
+                text: opts?.caption ?? "[media]",
+            });
             recordSentIfDedupEnabled(String(chatId), mediaText);
             env.emitOutput(formatOneBotAck("[QQ] sendMedia ok", sent));
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
-                chatId: String(chatId),
-                messageId: typeof sent === "object" && sent && "message_id" in sent ? (sent as { message_id?: unknown }).message_id : undefined,
-                text: opts?.caption ?? "[media]",
-                timestamp: Date.now(),
-            });
             return sent;
         },
         sendFile: async (chatId: string, filePath: string, opts?: { replyTo?: string | number; caption?: string; fileName?: string }) => {
@@ -464,17 +448,12 @@ export function createOneBotClientProxy(
             }
 
             const absFilePath = typeof filePath === "string" ? String(resolveLocalFile(filePath)) : filePath;
-            const sent = await env.callHost("onebot.sendFile", [chatId, absFilePath, opts]);
+            const sent = await send("onebot.sendFile", [chatId, absFilePath, opts], {
+                chatId: String(chatId),
+                text: opts?.caption ?? `[file:${filePath}]`,
+            });
             recordSentIfDedupEnabled(String(chatId), fileText);
             env.emitOutput(formatOneBotAck("[QQ] sendFile ok", sent));
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
-                chatId: String(chatId),
-                messageId: typeof sent === "object" && sent && "message_id" in sent ? (sent as { message_id?: unknown }).message_id : undefined,
-                text: opts?.caption ?? `[file:${filePath}]`,
-                timestamp: Date.now(),
-            });
             return sent;
         },
         sendSticker: async (chatId: string, sticker: string | Record<string, unknown>, opts?: { replyTo?: string | number; caption?: string }) => {
@@ -498,17 +477,12 @@ export function createOneBotClientProxy(
             const processedSticker = typeof sticker === "string"
                 ? sticker
                 : { ...sticker, file: resolveLocalFile((sticker as Record<string, unknown>).file) };
-            const sent = await env.callHost("onebot.sendSticker", [chatId, processedSticker, opts]);
+            const sent = await send("onebot.sendSticker", [chatId, processedSticker, opts], {
+                chatId: String(chatId),
+                text: stickerText,
+            });
             recordSentIfDedupEnabled(String(chatId), stickerText);
             env.emitOutput(formatOneBotAck("[QQ] sendSticker ok", sent));
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
-                chatId: String(chatId),
-                messageId: typeof sent === "object" && sent && "message_id" in sent ? (sent as { message_id?: unknown }).message_id : undefined,
-                text: stickerText,
-                timestamp: Date.now(),
-            });
             return sent;
         },
         searchStickers: async (query?: { emoji?: string | string[]; keywords?: string | string[]; limit?: number }) => {
@@ -529,17 +503,12 @@ export function createOneBotClientProxy(
                 });
                 return null;
             }
-            const sent = await env.callHost("onebot.sendFace", [chatId, String(faceId), opts]);
+            const sent = await send("onebot.sendFace", [chatId, String(faceId), opts], {
+                chatId: String(chatId),
+                text,
+            });
             recordSentIfDedupEnabled(String(chatId), text);
             env.emitOutput(formatOneBotAck("[QQ] sendFace ok", sent));
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
-                chatId: String(chatId),
-                messageId: typeof sent === "object" && sent && "message_id" in sent ? (sent as { message_id?: unknown }).message_id : undefined,
-                text,
-                timestamp: Date.now(),
-            });
             return sent;
         },
         sendTyping: async (_chatId: string) => {
@@ -606,21 +575,14 @@ export function createOneBotClientProxy(
             return null;
         }
 
-        const result = await env.callHost(hostMethod, hostMethod === "onebot.callApi" ? [normalizedAction, normalizedParams] : [normalizedParams]);
-        if (text) {
-            recordSentIfDedupEnabled(target, text);
-            env.notifyHost({
-                type: "system.agent_message_sent",
-                scene: "onebot",
-                chatId: target,
-                messageId: typeof result === "object" && result && "message_id" in result ? (result as { message_id?: unknown }).message_id : undefined,
-                text,
+        const args = hostMethod === "onebot.callApi" ? [normalizedAction, normalizedParams] : [normalizedParams];
+        const result = text
+            ? await send(hostMethod, args, {
+                chatId: target, text,
                 messageSegments: Array.isArray(normalizedParams.message) ? normalizedParams.message : undefined,
-                mentions: readMessageMentions((result as { mentions?: unknown } | null)?.mentions),
-                senderUserId: (result as { senderUserId?: string } | null)?.senderUserId,
-                timestamp: Date.now(),
-            });
-        }
+            })
+            : await env.callHost(hostMethod, args);
+        if (text) recordSentIfDedupEnabled(target, text);
         env.emitOutput(formatOneBotAck(`[QQ] ${normalizedAction} ok`, result));
         return result;
     }

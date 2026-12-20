@@ -83,6 +83,8 @@ llm_profiles:
   # provider: openai 的 profile 可设置 chat_request_mode: stream | non_stream。
   # 默认 non_stream；stream 使用 Chat Completions SSE，在后台聚合正文、推理和用量后返回。
   # 例如 ClinePass 等需要流式兼容的网关，设置 chat_request_mode: stream。
+  # Step Plan 的 step-5 流式调用若在正文中返回内部思考标记，
+  # 可在该 profile 设置 omit_stop_sequence: true，省略请求中的 stop 参数。
   # 流式默认发送 stream_options.include_usage: true；网关不支持时可通过
   # extra_body: { stream_options: { include_usage: false } } 覆盖。
 

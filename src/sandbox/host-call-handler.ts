@@ -37,6 +37,8 @@ import { timestampInputToIso } from "../core/timezone.js";
 import { resolveTodoDueAt } from "../core/todo-expiry.js";
 import { prefixedShortUuid } from "../core/ids.js";
 import { SandboxPool } from "./sandbox-pool.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { ExecutionBudget } from "./execution-budget.js";
 import { type Sandbox } from "./sandbox.js";
 import { getPendingMessageSignal, SendInterruptedError, type InterruptedSendPayload } from "./send-interrupt.js";
 
@@ -275,10 +277,6 @@ function enforceBackgroundWriteRestriction(method: string, args: unknown[], adap
             }
         }
     }
-}
-
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function getCaptionLength(value: unknown): number {
@@ -544,6 +542,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         adapter: PlatformAdapter,
         method: string,
         args: unknown[],
+        budget?: ExecutionBudget,
     ): Promise<void> => {
         const intent = getSendIntent(adapter.platform, method, args);
         if (!intent) return;
@@ -584,9 +583,10 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             waitMs,
             textLength: intent.textLength,
         });
-        const interrupted = signal
-            ? await signal.waitForChange(sinceVersion, waitMs)
-            : (await sleep(waitMs), false);
+        const wait = () => signal
+            ? signal.waitForChange(sinceVersion, waitMs, budget?.signal)
+            : sleep(waitMs, false, { signal: budget?.signal });
+        const interrupted = await (budget ? budget.duringTyping(wait) : wait());
         if (interrupted) {
             throw new SendInterruptedError(intent);
         }
@@ -595,7 +595,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         }
     };
 
-    return async (method: string, args: unknown[]) => {
+    return async (method: string, args: unknown[], budget?: ExecutionBudget) => {
         // 每次 host 调用最多构建一次 visibility 兜底上下文（懒加载，仅隐私相关分支会触发）。
         let _policy: PolicyContext | undefined;
         const policy = (): PolicyContext => (_policy ??= buildPolicyContext(chatId, memory));
@@ -660,7 +660,8 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                 const threadId = (parent as Record<string, unknown>).threadId;
                 return typeof threadId === "string" && threadId.length > 0;
             }
-            await applyInterruptibleHumanizedDelay(adapter, method, args);
+            await applyInterruptibleHumanizedDelay(adapter, method, args, budget);
+            budget?.check();
             return adapter.handleCall(method, args);
         }
 

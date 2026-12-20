@@ -9,6 +9,8 @@
  * - Worker → Host: result, notify, input_request, print, host_call
  */
 
+import { ExecutionBudget } from "./execution-budget.js";
+import { oneBotSentEvent, type OneBotReceipt } from "./onebot-receipt.js";
 import type { InterruptedSendPayload } from "./send-interrupt.js";
 import { randomUUID } from "node:crypto";
 import { OutputCapture, SHELL_BYTES, TOOL_BUDGET, ToolOutputs, compactOutput, sandboxOutputs } from "../core/tool-output.js";
@@ -120,10 +122,12 @@ interface WorkerMessage {
     message?: string;
     method?: string;
     args?: unknown[];
+    executionId?: string;
+    receipt?: OneBotReceipt;
 }
 
 interface HostCallHandler {
-    (method: string, args: unknown[]): Promise<unknown> | unknown;
+    (method: string, args: unknown[], budget?: ExecutionBudget): Promise<unknown> | unknown;
 }
 
 /** 单个 PTY 终端 Tab 的状态 */
@@ -186,6 +190,7 @@ export class Sandbox extends EventEmitter {
             resolve: (result: ExecutionResult) => void;
             reject: (err: Error) => void;
             timer?: ReturnType<typeof setTimeout>;
+            budget?: ExecutionBudget;
         }
     > = new Map();
     private requestCounter = 0;
@@ -365,6 +370,7 @@ export class Sandbox extends EventEmitter {
                         `Sandbox worker exited (code=${code}, signal=${signal}) while request ${id} was pending`
                     )
                 );
+                req.budget?.cancel();
                 if (req.timer) clearTimeout(req.timer);
             }
             this.pendingRequests.clear();
@@ -588,6 +594,7 @@ export class Sandbox extends EventEmitter {
             const pending = this.pendingRequests.get(msg.id);
             if (pending) {
                 this.pendingRequests.delete(msg.id);
+                pending.budget?.cancel();
                 if (pending.timer) clearTimeout(pending.timer);
                 pending.resolve({
                     output: msg.output ?? "",
@@ -604,7 +611,11 @@ export class Sandbox extends EventEmitter {
             // Agent 直接打印
             this.emit("print", msg.message);
         } else if (msg.type === "host_call" && msg.id && msg.method) {
-            void this.handleHostCall(msg.id, msg.method, msg.args ?? []);
+            const budget = msg.executionId ? this.pendingRequests.get(msg.executionId)?.budget : undefined;
+            // Runtime and background callbacks are not tied to an executeCode invocation.
+            if (!this.stopping && (!msg.executionId || (budget && !budget.signal.aborted))) {
+                void this.handleHostCall(msg.id, msg.method, msg.args ?? [], budget, msg.receipt);
+            }
         }
     }
 
@@ -627,7 +638,9 @@ export class Sandbox extends EventEmitter {
         }
     }
 
-    private async handleHostCall(id: string, method: string, args: unknown[]): Promise<void> {
+    private async handleHostCall(
+        id: string, method: string, args: unknown[], budget?: ExecutionBudget, receipt?: OneBotReceipt,
+    ): Promise<void> {
         if (!this.child?.stdin) return;
 
         try {
@@ -635,8 +648,15 @@ export class Sandbox extends EventEmitter {
                 throw new Error(`No host call handler registered for ${method}`);
             }
 
-            const value = normalizeProgrammaticTimestamps(await this.hostCallHandler(method, args));
-            if (!this.child?.stdin) return;
+            budget?.check();
+            const result = await this.hostCallHandler(method, args, budget);
+            // A platform ACK survives a worker exit. Never attribute a late ACK to a later execution.
+            if (budget && receipt && method.startsWith("onebot.")) {
+                const event = oneBotSentEvent(receipt, result);
+                if (event.messageId != null) this.emit(budget.signal.aborted ? "late_receipt" : "notify", event);
+            }
+            if (budget?.signal.aborted || !this.child?.stdin) return;
+            const value = normalizeProgrammaticTimestamps(result);
             const msg = JSON.stringify({
                 type: "host_call_result",
                 id,
@@ -645,7 +665,7 @@ export class Sandbox extends EventEmitter {
             });
             this.safeWrite(msg);
         } catch (err) {
-            if (!this.child?.stdin) return;
+            if (budget?.signal.aborted || !this.child?.stdin) return;
             const msg = JSON.stringify({
                 type: "host_call_result",
                 id,
@@ -669,7 +689,7 @@ export class Sandbox extends EventEmitter {
         const id = `req_${++this.requestCounter}`;
 
         return new Promise<ExecutionResult>((resolve, reject) => {
-            const timer = setTimeout(() => {
+            const budget = new ExecutionBudget(timeout, () => {
                 this.pendingRequests.delete(id);
                 const error = new Error(`Code execution timed out after ${timeout}ms`);
                 log.warn("execute: timeout, stopping sandbox worker", {
@@ -685,9 +705,9 @@ export class Sandbox extends EventEmitter {
                         error: String(err),
                     });
                 });
-            }, timeout);
+            });
 
-            this.pendingRequests.set(id, { resolve, reject, timer });
+            this.pendingRequests.set(id, { resolve, reject, budget });
 
             const msg = JSON.stringify({
                 type: "execute",
@@ -1036,6 +1056,7 @@ export class Sandbox extends EventEmitter {
 
     async stop(): Promise<void> {
         this.stopping = true;
+        for (const pending of this.pendingRequests.values()) pending.budget?.cancel();
         // Kill all PTY tabs
         for (const [, tab] of this.ptyTabs) {
             if (tab.pendingRequest) {
