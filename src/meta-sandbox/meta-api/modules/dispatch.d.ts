@@ -38,7 +38,7 @@ interface DispatchTaskSpec {
      * 其他 @[...] 会作为 literal string 传递，不抓取、不清洗、不联网。
      */
     quotes?: string[];
-    /** 需要额外加载的 Skill 模块名。基础模块不需要重复填写。 */
+    /** 要用或建议使用的技能模块名，按名册原样填写。基础模块免填。 */
     useSkills?: string[];
     /** 派发后自动记录待跟进 todo / remind。 */
     tracking?: DispatchTrackingSpec;
@@ -81,6 +81,7 @@ declare const dispatch: {
      * chatId 必须使用注意力切换头部里的 composite chatId，例如 "telegram:-1001234567890"。
      * dispatch 会自动解析 quote 并注入 Subagent 的任务 prompt；已移除 taskSpec.context。
      * dispatch 创建与完成都会写入全局 session digest；如果发起方是 Subagent，完成结果还会发回该 Subagent。
+     * 使用或推荐技能时，在 useSkills 中填写名册里的模块名。
      * 当派发的是提问、跨群转述、等待群友回应或重要回复时，优先在同一次调用里填写 tracking。
      *
      * @param chatId 目标 composite chatId。
