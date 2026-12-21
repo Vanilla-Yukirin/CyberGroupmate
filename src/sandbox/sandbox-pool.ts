@@ -71,6 +71,7 @@ export class SandboxPool {
     private config: SandboxPoolConfig;
     private cleanupTimer: ReturnType<typeof setInterval> | null = null;
     private _skillGeneration = 0;
+    private reloadRevision = 0;
 
     constructor(config?: Partial<SandboxPoolConfig>) {
         this.config = { ...DEFAULT_POOL_CONFIG, ...config };
@@ -137,7 +138,10 @@ export class SandboxPool {
             this.config.onAcquire(sandbox, chatId);
         }
 
+        const revision = this.reloadRevision;
         await sandbox.start();
+        // 启动中的 worker 尚未进入 pool，可能错过了其他会话的重载。
+        if (revision !== this.reloadRevision) sandbox.markSkillsStale();
 
         this.pool.set(chatId, {
             sandbox,
@@ -318,6 +322,14 @@ export class SandboxPool {
         if (count > 0) log.info("evictIdle: 强制回收闲置 sandbox", { count });
         if (skippedBg > 0) log.info("evictIdle: 跳过有后台命令的实例", { skippedBg });
         return count;
+    }
+
+    /** 会话内热重载：其他 worker 在下次执行前更新，保留 notebook、发送去重记录和后台任务。 */
+    notifySkillsReloaded(source: Sandbox): void {
+        this.reloadRevision++;
+        for (const { sandbox } of this.pool.values()) {
+            if (sandbox !== source) sandbox.markSkillsStale();
+        }
     }
 
     /**

@@ -296,7 +296,12 @@ async function buildAssignableSkillsRoster(): Promise<string> {
 
         const { getModuleRegistryCache } = await import("../subagent/code-act-executor.js");
         const roster = generateModuleRoster(getModuleRegistryCache(), baseSkills).trim();
-        return roster || "- （当前没有可额外指派的模块）";
+        if (!roster) return "- （当前没有可额外指派的模块）";
+        return [
+            "派发前先对照名册，按当前问题选择能直接回答的技能。用户无需说出技能名。匹配且有权使用时，把模块名原样写入 useSkills。skills.list() 由下属调用。",
+            "名册只供内部选用。涉及私人数据时核实请求人和目标会话的授权，有歧义先澄清。",
+            roster,
+        ].join("\n");
     } catch (error) {
         log.warn("构建可分配技能名册失败", { error: String(error) });
         return "- （技能名册暂不可用）";

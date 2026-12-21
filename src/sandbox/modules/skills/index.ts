@@ -78,13 +78,17 @@ export function installSkills(
 
 3. 使其生效
     - 文件创建或修改后，调用 \`skills.reload()\` 热重载
-    - 重载成功后，使用返回条目里的 \`bindingName\` 调用该 Skill；使用 \`path\` 读取/修改该 Skill 的文件。
-      例如目录名 \`find-ero\` 会暴露为合法 JS 变量 \`find_ero\`，文件仍在 \`skills/find-ero\`。`;
+    - 下一次 execute_code 才能使用新绑定。调用时以返回的 bindingName 为准，读写文件用 path。
+      例如 my-tool 的 TS 绑定是 myTool，纯 SKILL.md 默认是 my_tool。类型声明和示例须与实际绑定一致。`;
         },
         /** 列出当前已加载的 Skills */
         list: () => _managerCallbacks.listSkills(),
         /** 热重载所有 Skills（创建/修改 Skill 文件后调用） */
-        reload: () => _managerCallbacks.reloadSkills(),
+        reload: async () => {
+            const loaded = await _managerCallbacks.reloadSkills();
+            await env.callHost("skills.reloaded", []);
+            return loaded;
+        },
         /** 安装 npm 包到 workspace/skills/（如 skills.npmInstall(["axios", "cheerio"])） */
         npmInstall: (packages: string[]) => _managerCallbacks.npmInstall(packages),
     };

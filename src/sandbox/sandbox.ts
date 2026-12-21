@@ -695,6 +695,10 @@ export class Sandbox extends EventEmitter {
         }
     }
 
+    markSkillsStale(): void {
+        this.safeWrite(JSON.stringify({ type: "skills_changed" }));
+    }
+
     /**
      * 在 sandbox 中执行代码
      */

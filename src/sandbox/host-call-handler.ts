@@ -666,6 +666,13 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         }
 
         switch (method) {
+            case "skills.reloaded": {
+                // Host 只静态读取技能文档。不要在主进程 import 工作区里的代码。
+                const { refreshModuleRegistryCache } = await import("../subagent/code-act-executor.js");
+                refreshModuleRegistryCache();
+                sandboxPool.notifySkillsReloaded(sandbox);
+                return;
+            }
             case "shell.listTabs":
                 return sandbox.listShellTabs();
             case "shell.detach":

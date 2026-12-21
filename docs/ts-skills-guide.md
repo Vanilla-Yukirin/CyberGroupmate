@@ -147,7 +147,11 @@ declare const github: {
 A：是的。TS Skills 本身就是赋予系统高度定制权的 Node.js 插件。它在执行权限上近乎等同于主服务。所有的沙盒隔离只防御 Agent 实时生成的随机代码，不对由系统管理员（你）显式部署在工作区的依赖包做底层文件权限锁定。
 
 **Q：如果我在编写 index.ts 或 .d.ts 时改了代码，系统会热更新吗？**
-A：Sandbox Worker 本质是持续运行的长连接进程。如果你修改了 `index.ts` 的逻辑代码，或者是修改了 `.d.ts` 提供给 LLM 的注释，你都只需要**触发 Sandbox Worker 进程重启**方可重新动态加载，无须手动运行任何编译脚本。
+保存后执行 `await skills.reload()`。当前 Worker 重载入口，Host 重新解析名册，其他已启动的 Worker 在下次执行代码前同步。新的绑定要在下一个代码块调用，Meta 从下一次生成系统提示词时看到更新。
+
+TS Skill 的目录 `my-tool` 对应变量 `myTool`。请以重载结果的 `bindingName` 为准，保持类型声明和示例一致。名册优先使用声明文件里的 JSDoc，缺少时读取 `SKILL.md` 的单行 `description`。摘要只写适用场景，不写凭据或私聊内容。
+
+`workspace/skills` 由多个会话共享。`useSkills` 决定给当前任务展示哪些额外 API，无法限制底层文件和数据访问。涉及私人数据时，需在数据源或受信任的服务端校验调用方和目标会话的权限。
 
 **Q：如果在 `index.ts` 里有复杂的 TypeScript 语法（如 Enum、Type Assertion），Worker 能够加载吗？**
 A：框架已使用 `tsx`（TypeScript 执行器）接管了 Worker 的加载。因此你不仅能写标准的 ESM / CommonJS `index.js`，也可以直接零转译地使用现代 `index.ts` 语法进行加载。

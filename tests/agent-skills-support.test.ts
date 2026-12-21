@@ -158,6 +158,26 @@ describe("Agent Skills native support", () => {
         assert.equal(await (runtimeSkill?.exports.generate as () => Promise<string>)(), "ok");
     });
 
+    it("uses the actual TS binding and guide summary when a declaration has a stale name and no JSDoc", () => {
+        const dir = join(process.cwd(), "workspace", "skills", "test-room-probe");
+        writeFile(join(dir, "index.ts"), "export default { query: async () => true };");
+        writeFile(join(dir, "test-room-probe.d.ts"), "declare const test_room_probe: { query(): Promise<boolean> };");
+        writeFile(join(dir, "SKILL.md"), [
+            "---", "name: test-room-probe", "description: Read room occupancy.", "---", "Private setup notes.",
+        ].join("\n"));
+
+        refreshModuleRegistryCache();
+        const assigned = loadApiTypeDefs("onebot", new Set(["testRoomProbe"]));
+        assert.match(assigned, /## testRoomProbe\nRead room occupancy\.\n- query:/);
+        assert.doesNotMatch(assigned, /Private setup notes/);
+        const unassigned = loadApiTypeDefs("onebot", new Set(["skills", "test_room_probe"]));
+        assert.doesNotMatch(unassigned, /## test_room_probe|## testRoomProbe|Read room occupancy/);
+
+        writeFile(join(dir, "SKILL.md"), "---\ndescription:\nmetadata: internal-only\n---\n");
+        const entry = parseAllSkillDocs().find(mod => mod.name === "testRoomProbe");
+        assert.equal(entry?.description, "", "an empty summary must not consume the next metadata field");
+    });
+
     it("keeps hyphenated skill directory names separate from JS binding names", async () => {
         const skillDir = join(process.cwd(), "workspace", "skills", "find-ero");
         const skillMdPath = join(skillDir, "SKILL.md");

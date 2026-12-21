@@ -37,6 +37,7 @@ import { configureLogger } from "../core/logger.js";
 
 // ─── 全局 Skills 缓存（Worker 启动时加载一次） ───
 let loadedSkills: LoadedSkill[] = [];
+let skillsStale = false;
 
 const outputLedger: SandboxQuoteOutput[] = [];
 let outputLedgerCounter = 0;
@@ -138,7 +139,7 @@ interface HostCallMessage {
     args: unknown[];
 }
 
-type IncomingMessage = ExecuteMessage | ResetScopeMessage | InputResponseMessage | HostCallResultMessage;
+type IncomingMessage = { type: "skills_changed" } | ExecuteMessage | ResetScopeMessage | InputResponseMessage | HostCallResultMessage;
 type OutgoingMessage = ResultMessage | NotifyMessage | InputRequestMessage | PrintMessage | HostCallMessage;
 
 // ─── Task-scoped notebook state ───
@@ -603,6 +604,17 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
             running: boolean;
         }>);
 
+        // 被动同步不再通知 Host，避免各会话互相触发重载。先清标志以保留重载期间的新通知。
+        if (skillsStale) {
+            skillsStale = false;
+            try {
+                loadedSkills = await reloadAllSkills();
+            } catch (err) {
+                skillsStale = true;
+                throw err;
+            }
+        }
+
         // ─── 动态注入 TS Skills ───
         const skillArgNames: string[] = [];
         const skillArgValues: unknown[] = [];
@@ -741,7 +753,9 @@ rl.on("line", async (line: string) => {
     try {
         const msg: IncomingMessage = JSON.parse(line);
 
-        if (msg.type === "execute") {
+        if (msg.type === "skills_changed") {
+            skillsStale = true;
+        } else if (msg.type === "execute") {
             await executeCode(msg.id, msg.code, msg.scopeId);
         } else if (msg.type === "reset_scope") {
             resetNotebookScope(msg.scopeId);

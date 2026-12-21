@@ -33,7 +33,7 @@ function parseSkillMdFrontmatter(markdown: string): { name?: string; description
     const fm = match[1];
     const body = markdown.slice(match[0].length);
     const name = fm.match(/^name:\s*(.+)$/m)?.[1]?.trim();
-    const description = fm.match(/^description:\s*(.+)$/m)?.[1]?.trim();
+    const description = fm.match(/^description:[ \t]*(.+)$/m)?.[1]?.trim();
     return { name, description, body };
 }
 
@@ -252,27 +252,28 @@ function attachSkillGuideUse(skill: DiscoveredSkill, exports: Record<string, unk
     }
 }
 
-function createSkillMdModuleEntry(skill: DiscoveredSkill): ModuleEntry | null {
+function readSkillMdDescription(skill: DiscoveredSkill): string | null {
     if (!skill.skillMdPath) return null;
-
     try {
-        const raw = readFileSync(skill.skillMdPath, "utf-8");
-        const parsed = parseSkillMdFrontmatter(raw);
-        const description = parsed.description || "Agent Skill";
-        return {
-            name: skill.bindingName,
-            description,
-            methods: [{
-                name: "use",
-                brief: `打印并阅读该 Skill 的详细指南。调用: await ${skill.bindingName}.use(); 文件: ${skill.path}/SKILL.md`,
-                fullDoc: "",  // use() 本身即自文档（调用后输出 SKILL.md 全文），无需额外文档注入
-            }],
-        };
+        return parseSkillMdFrontmatter(readFileSync(skill.skillMdPath, "utf-8")).description ?? "";
     } catch (err) {
-        const msg = err instanceof Error ? err.stack ?? err.message : String(err);
-        log.warn(`解析 AgentSkill "${skill.name}" 的文档失败`, { error: msg });
+        log.warn("解析 Skill 文档失败", { skill: skill.name, error: String(err) });
         return null;
     }
+}
+
+function createSkillMdModuleEntry(skill: DiscoveredSkill): ModuleEntry | null {
+    const description = readSkillMdDescription(skill);
+    if (description === null) return null;
+    return {
+        name: skill.bindingName,
+        description: description || "Agent Skill",
+        methods: [{
+            name: "use",
+            brief: `打印并阅读该 Skill 的详细指南。调用: await ${skill.bindingName}.use(); 文件: ${skill.path}/SKILL.md`,
+            fullDoc: "",  // use() 本身即自文档（调用后输出 SKILL.md 全文），无需额外文档注入
+        }],
+    };
 }
 
 /**
@@ -425,10 +426,13 @@ export function parseAllSkillDocs(): ModuleEntry[] {
                 const content = readFileSync(skill.dtsPath, "utf-8");
                 const parsed = parseDtsFile(content, skill.dtsPath);
 
-                // 修正默认占位符名称为实际的 skill.name
+                // 一个代码入口只注入一个 JS 变量。声明文件可能沿用了文档型 Skill 的下划线命名。
                 for (const mod of parsed) {
-                    if (mod.name === "default") {
+                    if (parsed.length === 1 || mod.name === "default") {
                         mod.name = skill.bindingName;
+                    }
+                    if (!mod.description && mod.name === skill.bindingName && skill.skillMdPath) {
+                        mod.description = readSkillMdDescription(skill) ?? "";
                     }
                     entries.push(mod);
                 }
