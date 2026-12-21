@@ -56,6 +56,7 @@ import { SubagentManager } from "./subagent/subagent-manager.js";
 import { CallbackQueue } from "./subagent/callback-queue.js";
 import { AttentionAccumulator } from "./accumulator/attention-accumulator.js";
 import {
+    collectGroupMention,
     createDirectAddressItem,
     createSchedulerItem,
 } from "./accumulator/queue-entry-adapter.js";
@@ -896,11 +897,14 @@ async function main(): Promise<void> {
 
         postTaskWindows.recordMessage(chatId, event, { isDirectAttention, directReason: directReason || undefined });
 
+        const handledByPostTaskWindow = isDirectAttention && (executorProcessing
+            ? postTaskWindows.hasActiveWindow(chatId)
+            : postTaskWindows.tryForwardDirectMessage(chatId, event, directReason));
+        const collected = !executorProcessing && !handledByPostTaskWindow && !isDM
+            && collectGroupMention(accumulator, sub, directReason, event.mentions);
+
         if (isDirectAttention) {
-            const handledByPostTaskWindow = executorProcessing
-                ? postTaskWindows.hasActiveWindow(chatId)
-                : postTaskWindows.tryForwardDirectMessage(chatId, event, directReason);
-            if (!handledByPostTaskWindow) {
+            if (!handledByPostTaskWindow && !collected) {
                 const entry = sub.buildQueueEntry("DIRECT_ADDRESS");
                 accumulator.ingest(0, createDirectAddressItem(chatId, {
                     reason: directReason,

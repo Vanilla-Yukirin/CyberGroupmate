@@ -1,4 +1,4 @@
-import type { StickinessLevel } from "../subagent/types.js";
+import type { AttentionRecentMessage, StickinessLevel } from "../subagent/types.js";
 
 export type AttentionLayer = 0 | 1 | 2;
 
@@ -19,6 +19,13 @@ export interface AttentionItem {
     enqueuedAt: number;
     pressure?: number;
     ignoredCount?: number;
+    /** Only live group @ mentions have their own deadline. */
+    mention?: {
+        readyAt?: number;
+        messages: AttentionRecentMessage[];
+        triggerIds: string[];
+        senderIds: string[];
+    };
 }
 
 export interface AttentionSet {

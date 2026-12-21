@@ -64,6 +64,8 @@ export class MainAgentLoop {
 
     /** 循环状态 */
     private running = false;
+    private ticking = false;
+    private nextPollAt = 0;
     private tickCount = 0;
     private lastTickAt: number = 0;
     private lastNonIdleActivityAt: number = Date.now();
@@ -129,6 +131,8 @@ export class MainAgentLoop {
     start(): void {
         if (this.running) return;
         this.running = true;
+        this.nextPollAt = Date.now() + this.config.pollInterval;
+        this.accumulator.onMentionDeadlineChanged = () => this.scheduleNext();
         log.info("start: 主循环启动", { pollInterval: this.config.pollInterval });
         this.scheduleNext();
     }
@@ -138,6 +142,7 @@ export class MainAgentLoop {
      */
     stop(): void {
         this.running = false;
+        this.accumulator.onMentionDeadlineChanged = undefined;
         if (this.timer) {
             clearTimeout(this.timer);
             this.timer = null;
@@ -178,7 +183,7 @@ export class MainAgentLoop {
     /**
      * 执行一个 tick（适用于手动调用/测试）
      */
-    async tick(): Promise<{
+    async tick(mentionsOnly = false): Promise<{
         phase1Callbacks: number;
         phase2Eval: { activeCount: number; blockedCount: number };
         phase3Attended: string[];
@@ -190,7 +195,7 @@ export class MainAgentLoop {
         log.debug("tick: 开始", { tickCount: this.tickCount });
 
         // ═══ Phase 1: Drain Callbacks (Q5) ═══
-        const callbacks = this.callbackQueue.drain();
+        const callbacks = mentionsOnly ? [] : this.callbackQueue.drain();
         if (callbacks.length > 0) {
             this.lastNonIdleActivityAt = Date.now();
         }
@@ -263,7 +268,7 @@ export class MainAgentLoop {
         };
 
         const queueSnapshot = this.accumulator.getSnapshot();
-        if (queueSnapshot.active.length === 0 && callbacks.length === 0) {
+        if (!mentionsOnly && queueSnapshot.active.length === 0 && callbacks.length === 0) {
             const now = Date.now();
             if (this.shouldTriggerProactiveIdle(now)) {
                 this.lastProactiveIdleAt = now;
@@ -310,7 +315,7 @@ export class MainAgentLoop {
             });
         }
 
-        const attentionSet = cbOpen ? null : this.accumulator.flush();
+        const attentionSet = cbOpen ? null : this.accumulator.flush(Date.now(), mentionsOnly);
         const releasedItems = attentionSet?.items ? [...attentionSet.items] : [];
 
         if (!cbOpen) {
@@ -600,6 +605,16 @@ export class MainAgentLoop {
             case "DIRECT_ADDRESS":
                 if (!subagent) return null;
                 entry = subagent.buildQueueEntry("DIRECT_ADDRESS");
+                if (item.mention) {
+                    const { messages, triggerIds, senderIds } = item.mention;
+                    const merged = new Map([...messages, ...(entry.recentMessages ?? [])].map(m => [m.messageId, m]));
+                    entry.recentMessages = [...merged.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+                    entry.newMessageCount = Math.max(entry.newMessageCount, entry.recentMessages.length);
+                    entry.directAddressReason = "@mention";
+                    entry.directAddressMessageIds = triggerIds;
+                    entry.directAddressUserIds = senderIds.filter(Boolean).map(id => ensureCompositeId(getPlatform(item.chatId), id));
+                    break;
+                }
                 {
                     applyEmbeddedQueueEntry(entry, item.payload);
                     const directAddress = extractDirectAddressPayload(item.payload, item.chatId);
@@ -653,15 +668,27 @@ export class MainAgentLoop {
     // ─── 内部方法 ───
 
     private scheduleNext(): void {
-        if (!this.running) return;
+        if (!this.running || this.ticking) return;
+        if (this.timer) clearTimeout(this.timer);
+        const mentionAt = Math.max(this.circuitBreakerOpenUntil, this.accumulator.nextMentionAt());
+        const wakeAt = Math.min(this.nextPollAt, mentionAt);
         this.timer = setTimeout(async () => {
+            this.timer = null;
+            const now = Date.now();
+            const mentionsOnly = now < this.nextPollAt;
+            this.ticking = true;
             try {
-                await this.tick();
+                if (!mentionsOnly || now >= this.accumulator.nextMentionAt()) {
+                    await this.tick(mentionsOnly);
+                }
             } catch (err) {
                 log.error("tick 异常", { error: String(err) });
+            } finally {
+                this.ticking = false;
+                if (!mentionsOnly) this.nextPollAt = Date.now() + this.config.pollInterval;
+                this.scheduleNext();
             }
-            this.scheduleNext();
-        }, this.config.pollInterval);
+        }, Math.max(0, wakeAt - Date.now()));
         if (this.timer.unref) this.timer.unref();
     }
 }

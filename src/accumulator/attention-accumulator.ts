@@ -1,7 +1,7 @@
 import { GlobalState } from "../main-agent/global-state.js";
 import { createLogger } from "../core/logger.js";
 import { calculatePressure } from "./pressure.js";
-import type { SignalPoolItem } from "../subagent/types.js";
+import type { AttentionRecentMessage, SignalPoolItem } from "../subagent/types.js";
 import type { TopicSignalPayload } from "../pipeline/topic-signal.js";
 import type {
     AttentionAccumulatorSnapshot,
@@ -15,6 +15,8 @@ import type {
 } from "./types.js";
 
 const log = createLogger("attention-accumulator");
+const MENTION_QUIET_MS = 1_500;
+const MENTION_MAX_MS = 3_500;
 
 function isAttentionSource(value: string): value is AttentionSource {
     return value === "DIRECT_ADDRESS"
@@ -193,6 +195,55 @@ export class AttentionAccumulator {
         }
     }
 
+    onMentionDeadlineChanged?: () => void;
+
+    nextMentionAt(): number {
+        let at = Infinity;
+        for (const item of this.pending) {
+            at = Math.min(at, item.mention?.readyAt ?? Infinity);
+        }
+        return at;
+    }
+
+    hasPendingMention(chatId: string): boolean {
+        return this.pending.some(item => item.chatId === chatId && item.mention?.readyAt != null);
+    }
+
+    /** Keep the trigger and its continuations even if the Observer's last five move on. */
+    collectMention(chatId: string, message: AttentionRecentMessage, direct: boolean, now = Date.now()): boolean {
+        if (this.isBlocked(chatId)) return false;
+        const item = this.pending.find(p => p.chatId === chatId && p.mention?.readyAt != null);
+        if (!item?.mention) {
+            if (!direct) return false;
+            this.ingest(0, {
+                chatId, source: "DIRECT_ADDRESS", enqueuedAt: now, payload: { reason: "@mention" },
+                mention: {
+                    readyAt: now + MENTION_QUIET_MS, messages: [message],
+                    triggerIds: [message.messageId], senderIds: [message.userId],
+                },
+            });
+            return true;
+        }
+        const batch = item.mention;
+        if (batch.readyAt == null || (!direct && now >= batch.readyAt)) return false;
+        const sameSender = message.userId && batch.senderIds.includes(message.userId);
+        const repliesToBatch = message.replyToMessageId && batch.messages.some(m => m.messageId === message.replyToMessageId);
+        if (!direct && !sameSender && !repliesToBatch) return false;
+        if (batch.messages.some(m => m.messageId === message.messageId)) return true;
+        batch.messages.push(message);
+        if (direct) {
+            batch.triggerIds.push(message.messageId);
+            if (!sameSender) batch.senderIds.push(message.userId);
+        }
+        // A busy Meta may delay dispatch. New messages must never postpone an overdue wake.
+        const deadline = Math.min(now + MENTION_QUIET_MS, item.enqueuedAt + MENTION_MAX_MS);
+        if (now < batch.readyAt && deadline > batch.readyAt) {
+            batch.readyAt = deadline;
+            this.onMentionDeadlineChanged?.();
+        }
+        return true;
+    }
+
     ingest(layer: AttentionLayer, item: Omit<AttentionItem, "layer">): void {
         const entry: AttentionItem = {
             ...item,
@@ -227,7 +278,9 @@ export class AttentionAccumulator {
         }
 
         this.pending.push(entry);
-        if (this.windowStartedAt === null) {
+        if (entry.mention?.readyAt != null) {
+            this.onMentionDeadlineChanged?.();
+        } else if (this.windowStartedAt === null) {
             this.windowStartedAt = entry.enqueuedAt;
         }
     }
@@ -237,7 +290,10 @@ export class AttentionAccumulator {
             return;
         }
 
-        this.pending.push(cloneAttentionItem(item));
+        const retry = cloneAttentionItem(item);
+        // Busy executor: fall back to the regular poll instead of spinning on a past deadline.
+        if (retry.mention) retry.mention = { ...retry.mention, readyAt: undefined };
+        this.pending.push(retry);
         if (this.windowStartedAt === null) {
             this.windowStartedAt = item.enqueuedAt;
         } else {
@@ -252,7 +308,7 @@ export class AttentionAccumulator {
 
         this.pending = this.pending.filter((item) => item.chatId !== chatId);
         this.signalPool = this.signalPool.filter((item) => item.chatId !== chatId);
-        if (this.pending.length === 0) {
+        if (!this.pending.some(p => p.mention?.readyAt == null)) {
             this.windowStartedAt = null;
         }
 
@@ -299,7 +355,7 @@ export class AttentionAccumulator {
         this.pending = this.pending.filter((item) => item.chatId !== chatId);
         const signalBefore = this.signalPool.length;
         this.signalPool = this.signalPool.filter((item) => item.chatId !== chatId);
-        if (this.pending.length === 0) {
+        if (!this.pending.some(p => p.mention?.readyAt == null)) {
             this.windowStartedAt = null;
         }
         if (this.signalPool.length !== signalBefore) {
@@ -307,25 +363,25 @@ export class AttentionAccumulator {
         }
     }
 
-    flush(now: number = Date.now()): AttentionSet | null {
+    flush(now: number = Date.now(), mentionsOnly = false): AttentionSet | null {
         if (this.pending.length === 0 && this.signalPool.length === 0) {
             return null;
         }
 
-        if (
-            this.pending.length > 0
-            && this.windowStartedAt !== null
-            && now - this.windowStartedAt < this.windowMs
-        ) {
-            return null;
-        }
+        const regularReady = !mentionsOnly && (
+            this.windowStartedAt === null || now - this.windowStartedAt >= this.windowMs
+        );
+        const eligible = this.pending.filter(item => item.mention?.readyAt != null
+            ? now >= item.mention.readyAt
+            : regularReady);
+        if (!eligible.length && (!regularReady || !this.signalPool.length)) return null;
 
         this.refreshSignalPoolPressures(now);
-        const releasedPending = [...this.pending]
+        const releasedPending = eligible
             .sort(compareAttentionItemsAt(now))
             .slice(0, this.maxWindowItems);
         const remainingSlots = Math.max(0, this.maxWindowItems - releasedPending.length);
-        const releasedSignals = remainingSlots > 0
+        const releasedSignals = regularReady && remainingSlots > 0
             ? [...this.signalPool]
                 .sort(compareAttentionItemsAt(now))
                 .slice(0, remainingSlots)
@@ -348,7 +404,9 @@ export class AttentionAccumulator {
         const releasedSignalSet = new Set(releasedSignals);
         this.pending = this.pending.filter((item) => !releasedPendingSet.has(item));
         this.signalPool = this.signalPool.filter((item) => !releasedSignalSet.has(item));
-        this.windowStartedAt = this.pending.length > 0 ? now : null;
+        if (releasedPending.some(p => p.mention?.readyAt == null)) {
+            this.windowStartedAt = this.pending.some(p => p.mention?.readyAt == null) ? now : null;
+        }
         this.persistSignalPool();
 
         return {
