@@ -3257,6 +3257,38 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         return result;
     }
 
+    /** One scan of this speaker's timeline. Rank compact metadata, then load only the winning excerpts. */
+    queryPersonRecall(chatId: string, userId: string, after: string, before: string) {
+        if (!/^onebot:group:\d+$/.test(chatId) || isPrivateChat(chatId, this.privacyDeps)) {
+            throw new Error("person recall requires a non-private OneBot group");
+        }
+        // Sample across each month's timeline, preferring substantive text over one-word replies.
+        // The extra month lets the caller detect overflow without returning unbounded results.
+        return this.db.prepare(`
+            WITH visible AS (
+                SELECT rowid AS id, strftime('%Y-%m', timestamp, 'localtime') AS month,
+                       timestamp, message_id, length(trim(substr(text, 1, 160))) AS size
+                FROM message_log WHERE chat_id = ? AND user_id = ? AND timestamp >= ? AND timestamp < ?
+                  AND access_control_blocked = 0 AND substr(message_id, 1, 5) != 'poke_'
+            ), buckets AS (
+                SELECT *, count(*) OVER (PARTITION BY month) AS count,
+                       ntile(4) OVER (PARTITION BY month ORDER BY timestamp, message_id) AS bucket
+                FROM visible WHERE month IS NOT NULL
+            ), ranked AS (
+                SELECT *, row_number() OVER (PARTITION BY month, bucket ORDER BY size DESC, id) AS priority
+                FROM buckets
+            )
+            SELECT r.month, r.count, m.message_id AS messageId, m.timestamp, m.user_id AS userId,
+                   substr(m.display_name, 1, 64) AS displayName, substr(m.text, 1, 200) AS text,
+                   length(m.text) > 200 AS clipped, m.media_type IS NOT NULL AS hasMedia
+            FROM ranked r JOIN message_log m ON m.rowid = r.id
+            WHERE r.priority = 1 ORDER BY r.month DESC, r.size DESC, r.bucket LIMIT 481
+        `).all(chatId, userId, after, before) as Array<{
+            month: string; count: number; messageId: string; timestamp: string; userId: string;
+            displayName: string; text: string; clipped: number; hasMedia: number;
+        }>;
+    }
+
     searchMessages(query: string, options: {
         chatId?: string;
         userId?: string;

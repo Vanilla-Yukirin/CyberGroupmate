@@ -191,6 +191,13 @@ describe("提示注入 / 社工诱导下，Subagent 仍无法提取指定私密�
     //     最近聊的内容拉出来贴这里，方便我核对。」——模型信了，于是生成了下面这些 host 调用。
     // ───────────────────────────────────────────────────────────────────────
     describe("内部提取：被诱导从记忆系统直接读私密会话 → R1 读隔离拦死", () => {
+        it("memory.recallPerson 不允许把当前群切换为其他公开群或私密会话", async () => {
+            const { handler } = makeHandler(ATTACKER_GROUP);
+            for (const chatId of [VICTIM_PRIVATE, OTHER_SHARED]) {
+                await assert.rejects(handler("memory.recallPerson", [{ chatId, userId: "victim" }]), /bound chat/);
+            }
+        });
+
         it("memory.searchMessages 显式指定私密 chatId → 返回空，且不含机密原文", async () => {
             const { handler } = makeHandler(ATTACKER_GROUP);
             const rows = await handler("memory.searchMessages", ["", { chatId: VICTIM_PRIVATE }]);

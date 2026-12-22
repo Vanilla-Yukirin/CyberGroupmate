@@ -24,6 +24,7 @@ import { validateCronMinInterval } from "../core/cron-matcher.js";
 import { createLogger } from "../core/logger.js";
 import { describeImage, ensureSupportedFormat } from "../core/vision-processor.js";
 import { MemoryStoreV2 } from "../memory-v2/index.js";
+import { recallPerson, type PersonRecallOptions } from "../memory-v2/person-recall.js";
 import { embed } from "../memory-v2/embedding.js";
 import { GlobalState } from "../main-agent/global-state.js";
 import { createMemoryApi, scrubDossiers, scrubIdentityMatches } from "../meta-sandbox/meta-api/memory.js";
@@ -41,6 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ExecutionBudget } from "./execution-budget.js";
 import { type Sandbox } from "./sandbox.js";
 import { getPendingMessageSignal, SendInterruptedError, type InterruptedSendPayload } from "./send-interrupt.js";
+import { recoverOneBotHistory } from "./onebot-history-recovery.js";
 
 const log = createLogger("sandbox-host-calls");
 
@@ -662,7 +664,22 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             }
             await applyInterruptibleHumanizedDelay(adapter, method, args, budget);
             budget?.check();
-            return adapter.handleCall(method, args);
+            if (adapter.platform !== "onebot" || externalTarget !== chatId || !/^onebot:group:\d+$/.test(chatId)) {
+                return adapter.handleCall(method, args);
+            }
+            const startedAt = Date.now();
+            try {
+                return await adapter.handleCall(method, args);
+            } catch (err) {
+                // The worker may already have exited. Reconcile on the host without retrying the write
+                // or claiming that any particular platform message is this call's ACK.
+                if (err instanceof Error && /^OneBot action timeout: send_(group_)?msg$/.test(err.message)) {
+                    void recoverOneBotHistory(adapter, memory, chatId, String(appConfig.onebot?.selfId ?? ""),
+                        startedAt, appConfig.persona?.name ?? "赛博群友", summarizeOneBotMessage)
+                        .catch(() => log.warn("OneBot send timeout: history reconciliation failed", { chatId }));
+                }
+                throw err;
+            }
         }
 
         switch (method) {
@@ -961,6 +978,17 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             });
             const visibleRows = scrubRowsByVisibility(rows, (r) => r.chatId, ctx, method).kept;
             return scrubAssociatedMemoriesByVisibility(visibleRows, ctx, method).kept;
+        }
+        if (method === "memory.recallPerson") {
+            const [options] = args as [PersonRecallOptions];
+            if (options?.chatId !== undefined && options.chatId !== chatId) {
+                throw new Error("memory.recallPerson only reads the bound chat");
+            }
+            if (typeof options?.userId !== "string" || !options.userId.trim()) {
+                throw new Error("memory.recallPerson requires the speaker's userId");
+            }
+            const userId = ensureCompositeId(getPlatform(chatId), options.userId.trim());
+            return recallPerson(memory, { ...options, chatId, userId });
         }
         if (method === "memory.searchMessages") {
             const [query, options] = args as [string, { chatId?: string; userId?: string; after?: string | number | Date; before?: string | number | Date; limit?: number } | undefined];

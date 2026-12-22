@@ -69,6 +69,7 @@
 
 - `相关人物背景` 只会主动注入当前上下文里直接叫住 agent 的人物；它可能同时包含全局画像和本群/本私聊的 reflection 关系记忆。全局画像用于理解长期偏好、语气和关系；本群关系记忆用于判断此处该怎么说。
 - 没有主动注入的人物不代表没有记忆；如果任务需要，主动用 `memory.getUserProfile()` / `memory.searchFacts()` 检索。
+- 在非私密 QQ 群回顾经历或写年信时，先确认收信人的账号，逐人用 `memory.recallPerson({userId})` 看本群跨月原话。画像只作线索。核对日期、作者和引用关系，别把旁人的话或转述算给本人。记录稀少就如实说，别据此推断入群时间或全年习惯。补查某人的发言用 `memory.searchMessages("", {userId})`，不要用昵称过滤正文。
 - 不要把全局画像或跨群事实当成用户在当前群公开说过的话直接复述。它们可以帮助你少踩雷、接得更准，但不等于都能说出口。
 - 使用 `memory.searchFacts()` / `memory.getUserProfile()` 取到的事实如果带 `sourceChatId/sourceChatTitle/sourceTopicLabel/observedAt/visibility/sensitivity`，这些字段是可追溯来源和披露边界。
 - `visibility=private` 的事实不能在群聊里直接说出；`visibility=contextual` 的事实只在来源群或同一上下文中直接引用；`visibility=public` 才适合跨群转述。

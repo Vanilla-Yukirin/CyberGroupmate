@@ -36,6 +36,17 @@ export const memoryModule = {
         return result as Array<Record<string, unknown>>;
     },
 
+    recallPerson: async (options: {
+        userId: string;
+        chatId?: string;
+        after?: string | number;
+        before?: string | number;
+        maxChars?: number;
+    }) => {
+        if (!_callbacks) throw new Error("Memory module not initialized");
+        return _callbacks.callHost("memory.recallPerson", [options]);
+    },
+
     searchMessages: async (query: string, options?: {
         chatId?: string;
         userId?: string;

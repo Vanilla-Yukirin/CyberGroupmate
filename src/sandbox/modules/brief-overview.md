@@ -93,6 +93,7 @@ modules/memory.d.ts — 记忆检索模块类型定义
 
 - `searchFacts`: searchFacts(query, options?)
 - `searchTopics`: searchTopics(query, options?)
+- `recallPerson`: 按本人 userId 分月回顾当前群发言，带时间、作者和原消息 ID。回顾长期经历时优先用此方法。 after 含、before 不含，传 ISO 时间或毫秒。只列有记录的月份；样本为节选，空缺不能推断入群时间。 maxChars 默认 6000。仅当前非私密 QQ 群可用。
 - `searchMessages`: searchMessages(query, options?)
 - `getUserProfile`: getUserProfile(userId, chatId?)
 - `getRecentInteractions`: getRecentInteractions(chatId?, userId?, limit?)

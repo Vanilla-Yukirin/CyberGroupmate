@@ -100,6 +100,30 @@ interface MemoryModule {
         callbackPotential: number;
     }>>;
 
+    /** 按本人 userId 分月回顾当前群发言，带时间、作者和原消息 ID。回顾长期经历时优先用此方法。
+     * after 含、before 不含，传 ISO 时间或毫秒。只列有记录的月份；样本为节选，空缺不能推断入群时间。
+     * maxChars 默认 6000。仅当前非私密 QQ 群可用。 */
+    recallPerson(options: {
+        userId: string;
+        chatId?: string;
+        after?: string | number;
+        before?: string | number;
+        maxChars?: number;
+    }): Promise<{
+        chatId: string;
+        userId: string;
+        after: string;
+        before: string;
+        months: Array<{
+            month: string;
+            count: number;
+            samples: Array<{ timestamp: number; messageId: string; userId: string; displayName: string; text: string; clipped: boolean; hasMedia: boolean }>;
+            sampled: boolean;
+        }>;
+        coverageIncomplete: boolean;
+        truncated: boolean;
+    }>;
+
     searchMessages(query: string, options?: {
         chatId?: string;
         userId?: string;
