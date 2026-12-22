@@ -220,7 +220,7 @@ export class ContextEngine {
                 historicalRendered = fullRendered;
                 break;
             case "delta-only":
-                historicalRendered = changed ? provider.renderDelta!(deltaData) : null;
+                historicalRendered = changed ? provider.renderDelta!(deltaData, ctx) : null;
                 break;
             case "omit":
                 historicalRendered = `[${schema.label}: 见最新版本]`;

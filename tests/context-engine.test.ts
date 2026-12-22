@@ -32,6 +32,7 @@ import {
 } from "../src/context-engine/prompt-renderer-utils.js";
 import {
     getExecutorTaskProviders,
+    prepareExecutorMedia,
     executorHeaderProvider,
     executorDecisionsProvider,
     executorTopicSummaryProvider,
@@ -835,6 +836,43 @@ describe("Executor Providers", () => {
         const second = secondEngine.render({ ...ctx, taskId: "t2" });
 
         assert.equal(second.historicalContent, "");
+    });
+
+    it("恢复旧账本、窗口滑动和同 ID 编辑时，图片与链接封面跟随同一条消息增量", async () => {
+        const engine = new ContextEngine("media-delta");
+        engine.register(executorTargetMessagesProvider);
+        const base = { chatId: "onebot:private:1", taskId: "t", decisions: [] };
+        const pic = (id: string, data: string) => ({
+            id, sender: "A", text: "photo", timestamp: "2026-01-01T10:00:00Z",
+            processedMedia: [{ index: 0, base64Data: data, mimeType: "image/png" }],
+        });
+        const render = async (rows: NonNullable<ExecutorResolveContext["targetMedia"]>["rows"]) => {
+            const imageParts: Array<{ url: string }> = [];
+            const targetMedia = await prepareExecutorMedia(engine.ledger, rows, {
+                llmConfig: {} as any, enableOgPreview: false,
+            }, imageParts);
+            const r = engine.render({ ...base, targetMedia });
+            assert.ok(!JSON.stringify(r.tree).includes("data:image/"));
+            return { ...r, urls: imageParts.map(p => p.url.split(",")[1]) };
+        };
+        const a = pic("1", "AAAA"), b = pic("2", "BBBB");
+        const first = await render([a, b]);
+        assert.deepEqual(first.urls, ["AAAA", "BBBB"]);
+        const old = engine.render({ ...base, targetMessages: first.historicalContent.replace(/^##.*\n/, "") });
+        engine.commit(old.tree);
+        const same = await render([a, b]);
+        assert.deepEqual(same.urls, []);
+        assert.equal(same.historicalContent, "");
+        engine.commit(same.tree);
+        const c = { ...pic("3", "CCCC"), text: "[📷 图片2]", ogPreviews: [{
+            url: "example", imageBase64: "DDDD", imageMimeType: "image/png",
+        }] };
+        const mixed = await render([b, c]);
+        assert.deepEqual(mixed.urls, ["CCCC", "DDDD"]);
+        assert.match(mixed.historicalContent, /图片1.*\n.*封面图2/);
+        assert.doesNotMatch(mixed.historicalContent, /msgId:2/);
+        engine.commit(mixed.tree);
+        assert.deepEqual((await render([pic("2", "EEEE"), c])).urls, ["EEEE"]);
     });
 
     it("targetMessages delta 忽略距今尾注并只输出新增消息", () => {

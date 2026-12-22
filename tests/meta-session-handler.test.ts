@@ -163,6 +163,32 @@ function createMemoryStub() {
 }
 
 describe("createMetaSessionHandler", () => {
+    it("scopes the idle dispatch policy to a patrol, including an interrupted session", async () => {
+        const idlePatrol = { active: false };
+        const observed: boolean[] = [];
+        const handler = createMetaSessionHandler({
+            idlePatrol,
+            getPersona: () => ({ name: "Test" }),
+            globalState: {
+                getSessionDigests: () => [], getMetaSessionHistory: () => [], appendMetaSessionHistory() {},
+            },
+            memory: createMemoryStub() as any,
+            sandbox: new MetaSandbox({}),
+            getLlmConfigs: () => [TEST_LLM_CONFIG],
+            llmCaller: async () => {
+                observed.push(idlePatrol.active);
+                if (idlePatrol.active) throw new Error("interrupted patrol");
+                return { content: "[SESSION_DIGEST]done[/SESSION_DIGEST]\\n<end_turn>" };
+            },
+        });
+        await handler([{ ...createEntry(), source: "PROACTIVE_IDLE" }], []).catch(() => null);
+        assert.ok(observed.length && observed.every(Boolean));
+        assert.equal(idlePatrol.active, false);
+        observed.length = 0;
+        await handler([createEntry()], []);
+        assert.ok(observed.length && observed.every(value => !value));
+    });
+
     it("persists prior real actions when later invalid replies terminate the session", async () => {
         const persisted: Array<{ role: string; content: string }> = [];
         const answers = ['```js\nconsole.log("REAL-ACTION-RECEIPT");\n```', ...Array(3).fill("<longcat_tool_call>BAD-HISTORY</longcat_tool_call>")];

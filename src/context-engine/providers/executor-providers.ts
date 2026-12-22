@@ -12,7 +12,10 @@
  * 引擎会按声明式策略自动处理。
  */
 
+import { createHash } from "node:crypto";
 import type { SectionProvider, ResolveContext, DiffResult } from "../types.js";
+import type { ContextLedger } from "../context-ledger.js";
+import { enrichMessageMedia, formatMessages, type EnrichOptions, type RawMessage, type StickerDescriptionLookup } from "../../core/message-enricher.js";
 import { deriveChatType } from "../prompt-renderer-utils.js";
 import { formatTsForPrompt, getWeekdayLabel } from "../../core/timezone.js";
 
@@ -47,7 +50,13 @@ export interface ExecutorResolveContext extends ResolveContext {
         targetChatId?: string | null;
     }>;
     sessionDigestLimit?: number;
-    imageParts?: unknown[];
+    /** 只在本次渲染期间持有媒体，不把原图写入 ledger。 */
+    targetMedia?: {
+        rows: RawMessage[];
+        entries: ExecutorTargetMessageEntry[];
+        stickerDescriptionLookup?: StickerDescriptionLookup;
+        imageParts: Array<{ url: string }>;
+    };
     useSkills?: string[];
 }
 
@@ -58,6 +67,7 @@ interface ExecutorPersonContextData {
 }
 
 interface ExecutorTargetMessageEntry {
+    rowIndex?: number;
     key: string;
     signature: string;
     content: string;
@@ -254,6 +264,14 @@ function renderPersonContextGuidance(): string[] {
         "- 这些背景可能包含跨群全局画像和当前聊天的 reflection 关系记忆。全局画像用于调整语气、策略和关注点，当前聊天画像决定本群/本私聊里怎样表达。",
         "- 不要把全局画像、私聊细节或其他群事实当作当前群公开说过的话直接复述；除非任务明确要求且来源可公开，否则只把它们内化为回复策略。",
     ];
+}
+
+// 旧 session 的签名带有整批图片的序号和消息间隔。首次恢复时按单条消息重新对齐。
+function legacyTarget(entry: ExecutorTargetMessageEntry): [string, string] {
+    const body = entry.content.replace(/^(?:--- \(.+\) ---\n)+/, "");
+    let next = 0;
+    const signature = body.replace(/\[(📷 图片|🖼 封面图)\d+\]/gu, (_, label) => "[" + label + (++next) + "]");
+    return [body.match(TARGET_MESSAGE_HEADER_RE)?.[1] ?? entry.key, signature];
 }
 
 function makeTargetMessageEntry(content: string, index: number): ExecutorTargetMessageEntry {
@@ -669,6 +687,29 @@ export const executorQuotedContextProvider: SectionProvider<string> = {
 
 // ═══ 6. Target Messages ═══
 
+/** 先按原始消息筛选，避免历史附件占用新消息的图片上限或重复调用视觉模型。 */
+export async function prepareExecutorMedia(
+    ledger: ContextLedger, rows: RawMessage[], options: EnrichOptions, imageParts: Array<{ url: string }>,
+): Promise<NonNullable<ExecutorResolveContext["targetMedia"]>> {
+    const prior = ledger.getCommitted("executor.targetMessages")?.data as ExecutorTargetMessagesData | undefined;
+    const known = new Map(prior?.entries.map(entry => [entry.key, entry]));
+    const changed: RawMessage[] = [];
+    const entries = rows.map((row, rowIndex) => {
+        const key = row.id || "raw:" + rowIndex;
+        const signature = createHash("sha256").update(JSON.stringify(row)).digest("hex");
+        const previous = known.get(key);
+        if (previous?.signature === signature) return { ...previous, rowIndex };
+        changed.push(row);
+        return { key, rowIndex, signature, content: "" };
+    });
+    if (changed.length) await enrichMessageMedia(changed, options);
+    const stickerDescriptionLookup = options.stickerDescriptionLookup ?? options.stickerCache;
+    for (const entry of entries) {
+        if (!entry.content) entry.content = formatMessages([rows[entry.rowIndex]], [], { stickerDescriptionLookup, omitAge: true });
+    }
+    return { rows, entries, stickerDescriptionLookup, imageParts };
+}
+
 /** 目标消息 — delta-only（按消息块增量写入历史，忽略“距今”尾注抖动） */
 export const executorTargetMessagesProvider: SectionProvider<ExecutorTargetMessagesData> = {
     schema: {
@@ -679,6 +720,8 @@ export const executorTargetMessagesProvider: SectionProvider<ExecutorTargetMessa
         history: "delta-only",
     },
     resolve(ctx: ExecutorResolveContext) {
+        const media = ctx.targetMedia;
+        if (media) return media.entries.length ? { entries: media.entries } : null;
         return ctx.targetMessages ? parseTargetMessages(ctx.targetMessages) : null;
     },
     diff(current, committed): DiffResult<ExecutorTargetMessagesData> {
@@ -690,8 +733,11 @@ export const executorTargetMessagesProvider: SectionProvider<ExecutorTargetMessa
             };
         }
 
-        const committedMap = new Map(committed.entries.map(entry => [entry.key, entry.signature]));
-        const deltaEntries = current.entries.filter(entry => committedMap.get(entry.key) !== entry.signature);
+        const restoring = current.entries[0]?.rowIndex != null && committed.entries[0]?.rowIndex == null;
+        const committedMap = new Map(committed.entries.map(entry =>
+            restoring ? legacyTarget(entry) : [entry.key, entry.signature] as const));
+        const deltaEntries = current.entries.filter(entry =>
+            committedMap.get(entry.key) !== (restoring ? entry.content : entry.signature));
 
         return {
             full: current,
@@ -706,8 +752,13 @@ export const executorTargetMessagesProvider: SectionProvider<ExecutorTargetMessa
     render(data) {
         return `## 目标消息\n${renderTargetMessagesBody(data)}`;
     },
-    renderDelta(delta) {
-        const body = renderTargetMessagesBody(delta);
+    renderDelta(delta, ctx?: ExecutorResolveContext) {
+        const media = ctx?.targetMedia;
+        const body = media
+            ? formatMessages(delta.entries.map(entry => media.rows[entry.rowIndex!]), media.imageParts,
+                { stickerDescriptionLookup: media.stickerDescriptionLookup, omitAge: true,
+                    previousTimestamp: media.rows[(delta.entries[0].rowIndex ?? 0) - 1]?.timestamp })
+            : renderTargetMessagesBody(delta);
         return body ? `## 目标消息 (更新)\n${body}` : "";
     },
 };

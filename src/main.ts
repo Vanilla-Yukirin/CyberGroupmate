@@ -1214,7 +1214,9 @@ async function main(): Promise<void> {
     let activeUserProfilesForDispatch = new Map<string, ActiveUserProfile[]>();
     let metaSandbox: MetaSandbox | null = null;
     let harnessManager: import("./harness/manager.js").HarnessManager | null = null;
+    const idlePatrol = { active: false };
     const metaApiContext = buildMetaApiContext({
+        idlePatrol,
         memory,
         subagentManager,
         globalState,
@@ -1235,6 +1237,7 @@ async function main(): Promise<void> {
     metaSandbox = scopeEnabled() ? new IsolatedMetaSandbox(metaApiContext) : new MetaSandbox(metaApiContext);
 
     mainLoop.setMetaSessionHandler(createMetaSessionHandler({
+        idlePatrol,
         getPersona: () => loadConfig().persona,
         globalState,
         memory,

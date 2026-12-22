@@ -80,6 +80,7 @@ type SubagentLike = {
 type SubagentManagerReader = Pick<SubagentManager, "getOrCreate" | "getSessionFilePath">;
 
 export interface DispatchApiDeps {
+    idlePatrol?: { active: boolean };
     subagentManager: SubagentManagerReader;
     memory: MemoryStoreV2;
     globalState?: Pick<GlobalState,
@@ -105,6 +106,24 @@ export interface DispatchApiDeps {
     getActiveUserProfilesForChat?: (chatId: string) => ActiveUserProfile[] | undefined;
 }
 
+/** 仅限制空闲巡视产生的私聊。定时任务、直接消息与群聊仍按原路径派发。 */
+function patrolTrigger(deps: DispatchApiDeps, chatId: string): string | undefined {
+    const peer = chatId.match(/^onebot:private:(.+)$/)?.[1];
+    if (!peer && !deps.memory.getGroupModel(getGroupModelKey(chatId))?.isDirectMessage) return;
+    const latest = deps.memory.getRecentMessages(chatId, 1)[0];
+    const fromPeer = peer
+        ? latest?.userId === "onebot:" + peer
+        : latest?.userId !== (loadConfig().persona?.name ?? "agent") && latest?.userId !== "agent";
+    if (!latest?.messageId || !fromPeer) {
+        throw new Error("空闲巡视跳过私聊：对方没有新消息，等待对方开口。");
+    }
+    const previous = deps.globalState?.listDispatchedSubagentTasks({ chatId, limit: 1 }).tasks[0];
+    if (previous?.patrolMessageId === latest.messageId && previous.status !== "ERROR" && previous.status !== "TIMEOUT") {
+        throw new Error("空闲巡视跳过私聊：这条来信已交给执行器判断，不重复跟进。");
+    }
+    return latest.messageId;
+}
+
 export function createDispatchApi(deps: DispatchApiDeps) {
     return {
         taskToGroup: async (chatId: string, taskSpec: DispatchTaskSpec, options?: DispatchTaskOptions): Promise<DispatchTaskResult> => {
@@ -115,6 +134,8 @@ export function createDispatchApi(deps: DispatchApiDeps) {
             );
             assertNoLegacyContext(taskSpec);
             const source = normalizeDispatchSource(options?.source);
+            const patrolMessageId = source.type === "meta" && deps.idlePatrol?.active
+                ? patrolTrigger(deps, chatId) : undefined;
             const subagent = deps.subagentManager.getOrCreate(chatId) as SubagentLike;
             const executor = await ensureExecutor(subagent, chatId, deps);
             const taskId = deps.taskIdFactory?.() ?? shortUuid();
@@ -146,7 +167,12 @@ export function createDispatchApi(deps: DispatchApiDeps) {
                 createdAt: new Date().toISOString(),
             };
 
+            // 上面的异步准备期间可能已收到新消息，或另一项并发派发已占用本条来信。
+            if (patrolMessageId && patrolTrigger(deps, chatId) !== patrolMessageId) {
+                throw new Error("私聊状态已变化，结束本次巡视跟进。");
+            }
             deps.globalState?.recordDispatchedSubagentTask?.({
+                ...(patrolMessageId ? { patrolMessageId } : {}),
                 taskId,
                 chatId,
                 sourceType: source.type,

@@ -29,7 +29,7 @@ import { buildPrefixMap } from "../sandbox/api-intent-extractor.js";
 import { renderPrompt } from "../context-engine/template-engine.js";
 import { deriveChatType } from "../context-engine/prompt-renderer-utils.js";
 import { ContextEngine } from "../context-engine/context-engine.js";
-import { EXECUTOR_FOOTER_TEXT, getExecutorTaskProviders, type ExecutorResolveContext } from "../context-engine/providers/executor-providers.js";
+import { EXECUTOR_FOOTER_TEXT, getExecutorTaskProviders, prepareExecutorMedia, type ExecutorResolveContext } from "../context-engine/providers/executor-providers.js";
 import type { LLMConfig, VisionConfig } from "../core/config.js";
 import { resolveComponentProfiles, loadConfig } from "../core/config.js";
 import {
@@ -942,23 +942,16 @@ export class CodeActExecutor {
 
             // 3. 消息富化：媒体处理 + 格式化（委托 message-enricher）
             const recentMessages = ctx.recentMessages ?? [];
-            const enriched = await enrichMessages(
-                [...recentMessages].reverse().map(m => ({
-                    ...m,
-                    chatId: this.chatId,
-                })),
-                {
-                    visionConfig: this.visionConfig,
-                    llmConfig: resolveComponentProfiles("session")[0],
-                    visionLlmConfig: this.visionLlmConfig,
-                    downloadFn: this.downloadFn,
-                    stickerCache: this.memory ?? undefined,
-                    chatId: this.chatId,
-                    mediaDownloader: this.mediaDownloader,
-                },
-            );
-            const targetMessages = enriched.formattedText;
-            imageParts = enriched.imageParts;
+            const rows = [...recentMessages].reverse().map(m => ({ ...m, chatId: this.chatId }));
+            const targetMedia = await prepareExecutorMedia(this.contextEngine.ledger, rows, {
+                visionConfig: this.visionConfig,
+                llmConfig: resolveComponentProfiles("session")[0],
+                visionLlmConfig: this.visionLlmConfig,
+                downloadFn: this.downloadFn,
+                stickerCache: this.memory ?? undefined,
+                chatId: this.chatId,
+                mediaDownloader: this.mediaDownloader,
+            }, imageParts);
 
             const availableStickers = ctx.availableStickers?.length
                 ? ctx.availableStickers
@@ -976,7 +969,7 @@ export class CodeActExecutor {
                 personContext,
                 memoryContext: memoryContextText || undefined,
                 quotedContext: ctx.quotedContext,
-                targetMessages,
+                targetMedia,
                 availableStickers,
                 groundingContext: ctx.groundingContext,
                 sessionDigests: this.globalState?.getSessionDigests(),

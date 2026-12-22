@@ -46,6 +46,7 @@ export interface MetaSessionHandlerDeps {
     memory: Pick<IMemoryStoreV2, "getGroupModel" | "getProfilesForChat" | "getPersonIdentity" | "getTopicById" | "todoList" | "getRecentMessages">
         & Partial<Pick<IMemoryStoreV2, "getStickerDescription">>;
     sandbox: MetaSandbox;
+    idlePatrol?: { active: boolean };
     setActiveUserProfilesForDispatch?: (profilesByChatId: Map<string, ActiveUserProfile[]>) => void;
     getLlmConfigs: () => LLMConfig[];
     getVisionConfig?: () => VisionConfig | undefined;
@@ -84,6 +85,7 @@ export function createMetaSessionHandler(deps: MetaSessionHandlerDeps): MetaSess
 
         const result = await (async () => {
             try {
+                if (deps.idlePatrol) deps.idlePatrol.active = entries.every(entry => entry.source === "PROACTIVE_IDLE");
                 return await runMetaSession(messages, deps.sandbox, llmConfigs, {
                     maxTurns: deps.maxTurns,
                     codeTimeout: deps.codeTimeout,
@@ -96,6 +98,7 @@ export function createMetaSessionHandler(deps: MetaSessionHandlerDeps): MetaSess
                     },
                 });
             } finally {
+                if (deps.idlePatrol) deps.idlePatrol.active = false;
                 deps.setActiveUserProfilesForDispatch?.(new Map());
             }
         })();

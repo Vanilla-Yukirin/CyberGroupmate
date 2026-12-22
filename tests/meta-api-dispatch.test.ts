@@ -47,6 +47,41 @@ describe("quote refs", () => {
 });
 
 describe("createDispatchApi", () => {
+    it("空闲巡视不会重开私聊，沉默后同一来信不重复派发；新来信和调度正常", async () => {
+        const idlePatrol = { active: true };
+        const chat = "onebot:private:42";
+        let latest = { messageId: "1", userId: "onebot:7" };
+        const records: any[] = [];
+        const seen: string[] = [];
+        const api = createDispatchApi({
+            idlePatrol,
+            memory: { getRecentMessages: () => [latest], getGroupModel: () => null } as any,
+            subagentManager: {
+                getOrCreate: (chatId: string) => ({ chatId, codeActExecutor: { enqueue: () => seen.push(chatId) } }),
+                getSessionFilePath: () => "",
+            } as any,
+            accumulator: { markActioned() {} } as any,
+            globalState: {
+                listDispatchedSubagentTasks: () => ({ tasks: records.slice(-1) }),
+                recordDispatchedSubagentTask: (task: any) => records.push(task),
+            } as any,
+        });
+        const attempt = () => api.taskToGroup(chat, { contentDirection: "学习进展" });
+        await assert.rejects(attempt, /没有新消息/);
+        assert.equal(records.length, 0);
+        latest = { messageId: "2", userId: "onebot:42" };
+        const pair = await Promise.allSettled([attempt(), attempt()]);
+        assert.deepEqual(pair.map(p => p.status).sort(), ["fulfilled", "rejected"]);
+        Object.assign(records[0], { status: "COMPLETED", sentMessages: [] });
+        await assert.rejects(attempt, /不重复跟进/);
+        latest.messageId = "3";
+        await attempt();
+        latest.userId = "onebot:7";
+        idlePatrol.active = false;
+        await attempt();
+        assert.deepEqual(seen, [chat, chat, chat]);
+    });
+
     it("rejects the removed legacy context field", async () => {
         const api = createDispatchApi({
             memory: {} as any,

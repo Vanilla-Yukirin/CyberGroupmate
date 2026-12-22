@@ -257,7 +257,16 @@ export async function enrichMessages(
     messages: RawMessage[],
     options: EnrichOptions,
 ): Promise<EnrichedResult> {
-    const stickerDescriptionLookup = options.stickerDescriptionLookup ?? options.stickerCache;
+    await enrichMessageMedia(messages, options);
+    const imageParts: Array<{ url: string }> = [];
+    const formattedText = formatMessages(messages, imageParts, {
+        stickerDescriptionLookup: options.stickerDescriptionLookup ?? options.stickerCache,
+    });
+    return { formattedText, imageParts };
+}
+
+/** 原地富化；执行器可在选定消息增量后再一起编排文字和附件。 */
+export async function enrichMessageMedia(messages: RawMessage[], options: EnrichOptions): Promise<void> {
     const mediaDownloadEnabled = options.enableMediaDownload !== false;
     const downloadFn = mediaDownloadEnabled ? options.downloadFn : undefined;
     const mediaDownloader = mediaDownloadEnabled ? options.mediaDownloader : undefined;
@@ -319,14 +328,6 @@ export async function enrichMessages(
             log.warn("OG 预览富化失败，继续", { chatId: options.chatId, error: String(err) });
         }
     }
-
-    // ─── 3. 格式化消息文本 ───
-    const imageParts: Array<{ url: string }> = [];
-    const formattedText = formatMessages(messages, imageParts, {
-        stickerDescriptionLookup,
-    });
-
-    return { formattedText, imageParts };
 }
 
 // ─── 共享格式化函数 ───
@@ -625,10 +626,10 @@ function parseMediaAttachments(messages: RawMessage[], fallbackChatId?: string):
 export function formatMessages(
     messages: RawMessage[],
     imageParts: Array<{ url: string }>,
-    options?: { stickerDescriptionLookup?: StickerDescriptionLookup },
+    options?: { stickerDescriptionLookup?: StickerDescriptionLookup; omitAge?: boolean; previousTimestamp?: string },
 ): string {
     const lines: string[] = [];
-    let prevTimestamp: number | undefined;
+    let prevTimestamp = options?.previousTimestamp ? Date.parse(options.previousTimestamp) : undefined;
 
     for (const m of messages) {
         // ─── 时间间隔感知：间隔超过 30 分钟时插入分隔行 ───
@@ -725,7 +726,7 @@ export function formatMessages(
     }
 
     // ─── 最后一条消息距今时间标记 ───
-    if (prevTimestamp !== undefined) {
+    if (!options?.omitAge && prevTimestamp !== undefined) {
         const nowMs = Date.now();
         const sinceMs = nowMs - prevTimestamp;
         const sinceMin = Math.round(sinceMs / 60_000);

@@ -65,6 +65,7 @@ export function buildMetaApiContext(deps: BuildMetaApiContextDeps) {
         agents: createAgentsApi(deps.subagentManager, deps.memory),
         background: createBackgroundApi(deps.getHarnessManager ?? (() => null)),
         dispatch: createDispatchApi({
+            idlePatrol: deps.idlePatrol,
             memory: deps.memory,
             globalState: deps.globalState,
             subagentManager: deps.subagentManager,

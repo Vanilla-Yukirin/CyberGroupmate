@@ -313,6 +313,8 @@ export interface SubagentPostTaskFollowUpCallback {
 
 /** Meta 派发给 Subagent 的任务持久化记录 */
 export interface DispatchedSubagentTaskRecord {
+    /** 空闲巡视时触发私聊跟进的入站消息；同一条只交给执行器判断一次。 */
+    patrolMessageId?: string;
     taskId: string;
     chatId: string;
     sourceType?: "meta" | "subagent" | "harness";

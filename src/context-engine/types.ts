@@ -131,7 +131,7 @@ export interface SectionProvider<T = unknown> {
      * 仅 history="delta-only" 的 provider 需要实现。
      * 用于生成存入 conversationHistory 的精简版本。
      */
-    renderDelta?(delta: T): string;
+    renderDelta?(delta: T, ctx?: ResolveContext): string;
 
     /**
      * 计算数据的 identity hash。
