@@ -198,6 +198,9 @@ function buildResponsesInput(
         if (m.imageParts && m.imageParts.length > 0 && m.role === "user") {
             const content: ResponseInputMessageContentList = [{ type: "input_text", text: result ? "执行结果附件" : m.content }];
             for (const img of m.imageParts) {
+                if (img.label) {
+                    content.push({ type: "input_text", text: img.label });
+                }
                 content.push({
                     type: "input_image",
                     image_url: img.url,

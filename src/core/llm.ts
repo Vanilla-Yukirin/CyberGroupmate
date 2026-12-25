@@ -905,9 +905,10 @@ async function degradeMessagesForNonVisionModel(messages: ChatMessage[]): Promis
         const { imageParts: _dropped, ...rest } = message;
         const lines = parts.map((part, index) => {
             const description = descriptions.get(part.url);
+            const prefix = part.label ? `${index + 1}. ${part.label} ` : `${index + 1}. `;
             return description
-                ? `${index + 1}. ${description}`
-                : `${index + 1}. [该图描述失败，内容未知，不要猜测]`;
+                ? `${prefix}${description}`
+                : `${prefix}[该图描述失败，内容未知，不要猜测]`;
         });
         const note = `[图片 ×${parts.length}：当前模型不支持图片输入，以下是视觉模型对原图的转述]\n${lines.join("\n")}`;
         return {

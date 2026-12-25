@@ -49,6 +49,9 @@ export async function callOpenAI(
                 { type: "text", text: result ? "执行结果附件" : m.content },
             ];
             for (const img of m.imageParts) {
+                if (img.label) {
+                    parts.push({ type: "text", text: img.label });
+                }
                 parts.push({
                     type: "image_url",
                     image_url: {

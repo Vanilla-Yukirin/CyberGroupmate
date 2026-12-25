@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import type { SectionProvider, ResolveContext, DiffResult } from "../types.js";
 import type { ContextLedger } from "../context-ledger.js";
 import { enrichMessageMedia, formatMessages, type EnrichOptions, type RawMessage, type StickerDescriptionLookup } from "../../core/message-enricher.js";
+import type { ImagePart } from "../../core/llm/types.js";
 import { deriveChatType } from "../prompt-renderer-utils.js";
 import { formatTsForPrompt, getWeekdayLabel } from "../../core/timezone.js";
 
@@ -55,7 +56,7 @@ export interface ExecutorResolveContext extends ResolveContext {
         rows: RawMessage[];
         entries: ExecutorTargetMessageEntry[];
         stickerDescriptionLookup?: StickerDescriptionLookup;
-        imageParts: Array<{ url: string }>;
+        imageParts: ImagePart[];
     };
     useSkills?: string[];
 }
@@ -689,7 +690,7 @@ export const executorQuotedContextProvider: SectionProvider<string> = {
 
 /** 先按原始消息筛选，避免历史附件占用新消息的图片上限或重复调用视觉模型。 */
 export async function prepareExecutorMedia(
-    ledger: ContextLedger, rows: RawMessage[], options: EnrichOptions, imageParts: Array<{ url: string }>,
+    ledger: ContextLedger, rows: RawMessage[], options: EnrichOptions, imageParts: ImagePart[],
 ): Promise<NonNullable<ExecutorResolveContext["targetMedia"]>> {
     const prior = ledger.getCommitted("executor.targetMessages")?.data as ExecutorTargetMessagesData | undefined;
     const known = new Map(prior?.entries.map(entry => [entry.key, entry]));

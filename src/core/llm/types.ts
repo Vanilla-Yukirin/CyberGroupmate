@@ -10,6 +10,8 @@ export interface ImagePart {
     /** data:image/jpeg;base64,... 或 URL */
     url: string;
     detail?: "auto" | "low" | "high";
+    /** 紧贴在该图片块前发送的文本锚点（绑定消息 ID、发送者与本地文件路径） */
+    label?: string;
 }
 
 /**

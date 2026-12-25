@@ -20,7 +20,7 @@ import { formatTsForPrompt } from "./timezone.js";
 import { createLogger } from "./logger.js";
 import { formatMessageSender, formatMessageMentions, type MessageMention } from "./message-provenance.js";
 import { extractUrls, fetchOpenGraphBatch, downloadOgImage, type OGResult } from "./opengraph.js";
-import { callLLMWithFallback, type ChatMessage } from "./llm.js";
+import { callLLMWithFallback, type ChatMessage, type ImagePart } from "./llm.js";
 
 const log = createLogger("message-enricher");
 
@@ -108,7 +108,7 @@ export interface EnrichedResult {
     /** 格式化后的消息文本（多行，每条一行） */
     formattedText: string;
     /** 路径 A: 收集到的 base64 图片 data URI（用于多模态 LLM） */
-    imageParts: Array<{ url: string }>;
+    imageParts: ImagePart[];
 }
 
 // ─── 媒体字段归一化 ───
@@ -258,7 +258,7 @@ export async function enrichMessages(
     options: EnrichOptions,
 ): Promise<EnrichedResult> {
     await enrichMessageMedia(messages, options);
-    const imageParts: Array<{ url: string }> = [];
+    const imageParts: ImagePart[] = [];
     const formattedText = formatMessages(messages, imageParts, {
         stickerDescriptionLookup: options.stickerDescriptionLookup ?? options.stickerCache,
     });
@@ -625,7 +625,7 @@ function parseMediaAttachments(messages: RawMessage[], fallbackChatId?: string):
  */
 export function formatMessages(
     messages: RawMessage[],
-    imageParts: Array<{ url: string }>,
+    imageParts: ImagePart[],
     options?: { stickerDescriptionLookup?: StickerDescriptionLookup; omitAge?: boolean; previousTimestamp?: string },
 ): string {
     const lines: string[] = [];
@@ -660,12 +660,16 @@ export function formatMessages(
 
             for (const pm of m.processedMedia) {
                 if (pm.base64Data && pm.mimeType) {
-                    // 路径 A: 收集 base64 图片，追加带序号的标签
+                    // 路径 A: 收集 base64 图片，追加带序号与消息锚点的标签
+                    const slot = imageParts.length + 1;
+                    const senderTag = formatMessageSender(m.sender, m.userId);
+                    const fileHint = pm.filePath ? ` 文件: ${pm.filePath}` : "";
+                    const label = `[图片${slot} — 对应消息 msgId:${m.id ?? "?"} | 发送者: ${senderTag}${pm.filePath ? ` | 本地文件: ${pm.filePath}` : ""}]`;
                     imageParts.push({
                         url: `data:${pm.mimeType};base64,${pm.base64Data}`,
+                        label,
                     });
-                    const fileHint = pm.filePath ? ` 文件: ${pm.filePath}` : "";
-                    textPart = textPart ? `${textPart} [📷 图片${imageParts.length}]${fileHint}` : `[📷 图片${imageParts.length}]${fileHint}`;
+                    textPart = textPart ? `${textPart} [📷 图片${slot}]${fileHint}` : `[📷 图片${slot}]${fileHint}`;
                 } else if (pm.filePath && pm.description) {
                     // 有文件路径 + 描述（video/document/animation 或 vision 描述的图片）
                     const mediaText = pm.description.startsWith("[")
@@ -709,11 +713,13 @@ export function formatMessages(
                 if (og.imageDescription) {
                     parts.push(`封面: ${og.imageDescription}`);
                 }
-                if (og.imageBase64 && og.imageMimeType) {
+                if (!og.imageDescription && og.imageBase64 && og.imageMimeType) {
+                    const slot = imageParts.length + 1;
                     imageParts.push({
                         url: `data:${og.imageMimeType};base64,${og.imageBase64}`,
+                        label: `[封面图${slot} — 对应消息 msgId:${m.id ?? "?"} 的网页链接预览封面，非用户发送的原图]`,
                     });
-                    parts.push(`[🖼 封面图${imageParts.length}]`);
+                    parts.push(`[🖼 封面图${slot}]`);
                 }
                 const sitePrefix = og.siteName ? `${og.siteName}: ` : "";
                 const previewText = `[🔗 链接预览: ${sitePrefix}${parts.join(" — ")}]`;

@@ -45,6 +45,9 @@ export async function callAnthropic(
                 { type: "text", text: m.content },
             ];
             for (const img of m.imageParts) {
+                if (img.label) {
+                    parts.push({ type: "text", text: img.label });
+                }
                 // Anthropic 需要 base64 source 格式
                 const dataMatch = img.url.match(/^data:([^;]+);base64,(.+)$/);
                 if (dataMatch) {

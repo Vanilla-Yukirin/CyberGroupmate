@@ -72,6 +72,9 @@ function convertMessages(messages: ChatMessage[]): {
         // 图片 parts（支持 base64 和 URL）
         if (msg.imageParts && msg.imageParts.length > 0 && msg.role === "user") {
             for (const img of msg.imageParts) {
+                if (img.label) {
+                    parts.push({ text: img.label });
+                }
                 const dataMatch = img.url.match(/^data:([^;]+);base64,(.+)$/);
                 if (dataMatch) {
                     parts.push({
