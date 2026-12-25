@@ -22,7 +22,7 @@ import {
 } from "../core/config.js";
 import { validateCronMinInterval } from "../core/cron-matcher.js";
 import { createLogger } from "../core/logger.js";
-import { describeImage, ensureSupportedFormat } from "../core/vision-processor.js";
+import { describeImage, describeImages, ensureSupportedFormat } from "../core/vision-processor.js";
 import { MemoryStoreV2 } from "../memory-v2/index.js";
 import { recallPerson, type PersonRecallOptions } from "../memory-v2/person-recall.js";
 import { embed } from "../memory-v2/embedding.js";
@@ -899,7 +899,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             return;
         }
 
-        if (method === "vision.see") {
+        if (method === "vision.see" || method === "vision.sees") {
             const first = args[0];
             const hasOptions = first && typeof first === "object" && !Array.isArray(first);
             let customPrompt: string | undefined;
@@ -914,12 +914,28 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                 imagePaths = args as string[];
             }
             if (!imagePaths || imagePaths.length === 0) {
-                throw new Error("vision.see() 至少需要传入一个图片路径");
+                throw new Error(`${method}() 至少需要传入一个图片路径`);
             }
             const workspaceRoot = resolve("workspace");
             const visionConfigs = resolveComponentProfiles("vision");
 
-            const results = await Promise.all(imagePaths.map(async (userPath) => {
+            const mimeMap: Record<string, string> = {
+                jpg: "image/jpeg",
+                jpeg: "image/jpeg",
+                png: "image/png",
+                webp: "image/webp",
+                gif: "image/gif",
+                bmp: "image/bmp",
+                tiff: "image/tiff",
+                tif: "image/tiff",
+                avif: "image/avif",
+                svg: "image/svg+xml",
+            };
+
+            const loaded = await Promise.all(imagePaths.map(async (userPath) => {
+                if (typeof userPath !== "string" || !userPath.trim()) {
+                    throw new Error(`${method}() 图片路径必须是非空字符串`);
+                }
                 let resolvedPath: string;
                 if (userPath.startsWith("/")) {
                     resolvedPath = resolve(userPath);
@@ -936,24 +952,19 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
 
                 const rawBuffer = readFileSync(resolvedPath);
                 const ext = resolvedPath.split(".").pop()?.toLowerCase() ?? "";
-                const mimeMap: Record<string, string> = {
-                    jpg: "image/jpeg",
-                    jpeg: "image/jpeg",
-                    png: "image/png",
-                    webp: "image/webp",
-                    gif: "image/gif",
-                    bmp: "image/bmp",
-                    tiff: "image/tiff",
-                    tif: "image/tiff",
-                    avif: "image/avif",
-                    svg: "image/svg+xml",
-                };
                 const mimeType = mimeMap[ext] ?? "image/png";
                 const { buffer, mimeType: finalMime } = await ensureSupportedFormat(rawBuffer, mimeType);
-                return describeImage(buffer, finalMime, visionConfigs, customPrompt);
+                return {
+                    buffer,
+                    mimeType: finalMime,
+                    displayPath: rel.replace(/\\/g, "/"),
+                };
             }));
 
-            return results;
+            if (method === "vision.sees") {
+                return describeImages(loaded, visionConfigs, customPrompt);
+            }
+            return Promise.all(loaded.map((item) => describeImage(item.buffer, item.mimeType, visionConfigs, customPrompt)));
         }
 
         if (method === "memory.searchFacts") {

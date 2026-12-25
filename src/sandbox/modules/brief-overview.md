@@ -57,7 +57,7 @@ modules/emergency.d.ts — 紧急拉黑模块类型定义 遇到你无法处理�
 - `callApi`: 调用受控的飞书 IM 原生 API。chatId 是安全归属上下文；payload 保持 SDK 的 { path, params, data } 形状。 消息、表情、Pin、群资料、成员、管理员、群菜单、群发言权限、群公告和群置顶能力均通过此入口开放。 转发仅支持 receive_id_type: "chat_id"，收件人与所有源消息必须属于 chatId；不开放全局群聊发现。
 
 ## fs
-filesystem.d.ts — 文件系统操作模块类型定义 所有路径操作限定在 workspace/ 目录下。 支持相对路径（相对于 workspace/）和绝对路径。
+filesystem.d.ts — 文件系统操作模块类型定义 所有路径操作限定在 workspace/ 目录下。 支持相对路径（相对于 workspace/）和绝对路径。 完整读写、替换和补丁限制 5 MiB，追加按最终大小计算。超限请用 readLines 分页或 bash 流式处理。
 
 - `readLines`: 按行预览 UTF-8 文件。offset 从 1 开始，最多 2000 行、单行 2000 字符、共 50 KiB。nextOffset 为 null 表示读完。 用 fs.readFile 取得未裁剪的原文进行程序处理。大文件优先在程序内筛选后再打印。
 - `readFile`: 读取文件内容。
@@ -227,5 +227,7 @@ telegram.d.ts — Telegram 平台 API 这是系统注入的 Telegram host proxy 
 ## vision
 modules/vision.d.ts — Vision 视觉模块类型定义 提供图片识别能力，让 Agent 可以"看到"图片并理解其内容。 图片路径限定在 workspace/ 目录下。 vision: VisionModule — 全局可用
 
-- `see`: 看图：读取一张或多张图片文件，返回每张图片的文字描述。 使用 Vision LLM 分析图片内容，支持 JPEG、PNG、WebP 等常见格式。
-- `see`: 看图（自定义分析）：用指定 prompt 分析图片，而不是默认的"描述内容"。
+- `see`: 单图/逐图独立看图：读取一张或多张图片，返回与输入路径一一对应的描述数组（Promise<string[]>）。 传多张图时每张图单独请求、互不可见；需要跨图对比或关联分析时请改用 vision.sees。
+- `see`: 单图/逐图自定义看图：用指定 prompt 逐张独立分析图片（多图互不可见），返回与输入路径一一对应的 Promise<string[]>； 需要跨图对比或关联分析时请改用 vision.sees。
+- `sees`: 多图同屏联合看图：把所有图片放入同一个 Vision 请求联合分析（自动按顺序标注 [图片1]、[图片2]…）， 返回单个 Promise<string>（非数组，勿用 const [x] 解构）。适合跨图对比、连续截图拼接、多帧动作等图片间有交互或关联的场景。
+- `sees`: 多图同屏自定义看图：在同一个 Vision 请求中按 prompt 联合分析所有图片（自动标注 [图片1]、[图片2]…，prompt 中可直接按编号指向）， 返回单个 Promise<string>（非数组，勿用 const [x] 解构）。

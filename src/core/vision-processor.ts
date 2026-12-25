@@ -10,7 +10,7 @@
  * Sticker 支持 emoji_only / vision_cache / vision_each 三种模式。
  */
 
-import { callLLMWithFallback, type ChatMessage } from "./llm.js";
+import { callLLMWithFallback, type ChatMessage, type ImagePart } from "./llm.js";
 import { resolveComponentTimeout, type LLMConfig, type VisionConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 import type { MediaDownloader } from "./media-downloader.js";
@@ -894,6 +894,67 @@ export async function describeImage(
     });
     const collapseNewlines = !trimmedPrompt;
     return normalizeVisionDescription(response.content, collapseNewlines);
+}
+
+export interface VisionLabeledImageInput {
+    buffer: Buffer;
+    mimeType: string;
+    /** 用于 [图片N: displayPath] 文本锚点展示的相对路径 */
+    displayPath?: string;
+}
+
+/**
+ * 调用 Vision LLM 在单次请求中联合分析多张（或单张）图片，
+ * 每张图片前自动注入 [图片1: path]、[图片2: path] 交错锚点。
+ */
+export async function describeImages(
+    images: VisionLabeledImageInput[],
+    visionConfigs: LLMConfig[],
+    customPrompt?: string,
+): Promise<string> {
+    if (images.length === 0) {
+        throw new Error("describeImages 至少需要传入一张图片");
+    }
+
+    const imageParts: ImagePart[] = images.map((img, idx) => {
+        const num = idx + 1;
+        const b64 = img.buffer.toString("base64");
+        const label = img.displayPath
+            ? `[图片${num}: ${img.displayPath}]`
+            : `[图片${num}]`;
+        return {
+            url: `data:${img.mimeType};base64,${b64}`,
+            label,
+        };
+    });
+
+    const trimmedPrompt = customPrompt?.trim();
+    let userContent: string;
+    if (images.length === 1) {
+        userContent = trimmedPrompt
+            ? `你将看到 1 张图片，紧跟在标签 [图片1] 之后。\n\n${trimmedPrompt}`
+            : "你将看到 1 张图片，紧跟在标签 [图片1] 之后。请具体而详细地描述 [图片1] 的内容。如图中有文字/代码，尽你所能给出完整内容。";
+    } else {
+        const header = `你将同时看到 ${images.length} 张图片，每张图片紧跟在各自的编号标签（[图片1] 至 [图片${images.length}]）之后。涉及具体图片时请明确使用 [图片1]、[图片2] 等编号区分指向，不要把不同图片的特征混为一谈。`;
+        userContent = trimmedPrompt
+            ? `${header}\n\n${trimmedPrompt}`
+            : `${header}\n\n请按编号说明每张图片的主要内容，并指出它们之间的关联、异同或衔接关系。如图中有文字/代码，尽你所能给出完整内容。`;
+    }
+
+    const messages: ChatMessage[] = [
+        {
+            role: "user",
+            content: userContent,
+            imageParts,
+        },
+    ];
+
+    const response = await callLLMWithFallback(messages, visionConfigs, {
+        caller: "vision",
+        timeoutMs: resolveComponentTimeout("vision"),
+        noVisionDegrade: true,
+    });
+    return normalizeVisionDescription(response.content, false);
 }
 
 /**

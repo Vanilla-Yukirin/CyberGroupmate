@@ -74,14 +74,14 @@ const data = await telegram.downloadMedia(...);
 // ...
 ```
 
-### 用自定义 prompt 分析（特定视角）
+### 用自定义 prompt 联合分析多帧（特定视角）
 
-抽帧后默认是"描述内容"。需要特定分析时（动作识别、文字提取、状态判断）传 `{ prompt }`，结果保留原始换行格式：
+抽帧后需要结合多帧判断连贯动作或变化时，用 `vision.sees`（把所有帧放入同一个请求并自动标注 `[图片1]`、`[图片2]`…，返回单个 `string`，非数组）；如果只想逐帧独立描述每张图，再使用 `vision.see`：
 
 ```typescript
-// 判断 GIF 里角色的动作（结合多帧）
-const actionDesc = await vision.see(
-    { prompt: "结合多帧，简要描述这个角色在做什么动作" },
+// 判断 GIF 里角色的动作（同屏结合多帧）
+const actionDesc = await vision.sees(
+    { prompt: "结合 [图片1] 至最后一帧的连续画面，简要描述这个角色在做什么动作" },
     ...framePaths,
 );
 ```
