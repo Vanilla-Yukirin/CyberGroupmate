@@ -22,7 +22,19 @@ import {
 } from "../core/config.js";
 import { validateCronMinInterval } from "../core/cron-matcher.js";
 import { createLogger } from "../core/logger.js";
-import { describeImage, describeImages, ensureSupportedFormat } from "../core/vision-processor.js";
+import {
+    DEFAULT_GIF_FRAMES,
+    MAX_GIF_FRAMES,
+    describeExtractedFrames,
+    describeGif,
+    describeImage,
+    describeImages,
+    detectImageMime,
+    ensureSupportedFormat,
+    extractAnimationFrames,
+    isAnimatedWebpBuffer,
+    type VisionLabeledImageInput,
+} from "../core/vision-processor.js";
 import { MemoryStoreV2 } from "../memory-v2/index.js";
 import { recallPerson, type PersonRecallOptions } from "../memory-v2/person-recall.js";
 import { embed } from "../memory-v2/embedding.js";
@@ -899,6 +911,67 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             return;
         }
 
+        if (method === "vision.see_gif" || method === "vision.seeGif") {
+            let userPath: unknown;
+            let customPrompt: string | undefined;
+            let frames = DEFAULT_GIF_FRAMES;
+            const first = args[0];
+            if (first && typeof first === "object" && !Array.isArray(first)) {
+                const opts = first as { prompt?: unknown; frames?: unknown };
+                if (typeof opts.prompt === "string" && opts.prompt.trim()) customPrompt = opts.prompt.trim();
+                if (opts.frames !== undefined) frames = opts.frames as number;
+                userPath = args[1];
+            } else {
+                userPath = first;
+                const second = args[1];
+                if (second && typeof second === "object" && !Array.isArray(second)) {
+                    const opts = second as { prompt?: unknown; frames?: unknown };
+                    if (typeof opts.prompt === "string" && opts.prompt.trim()) customPrompt = opts.prompt.trim();
+                    if (opts.frames !== undefined) frames = opts.frames as number;
+                } else {
+                    if (typeof second === "string" && second.trim()) customPrompt = second.trim();
+                    if (args[2] !== undefined) frames = args[2] as number;
+                }
+            }
+            if (typeof userPath !== "string" || !userPath.trim()) {
+                throw new Error(`${method}() 必须传入有效的图片路径字符串`);
+            }
+            if (typeof frames !== "number" || !Number.isInteger(frames) || frames < 1 || frames > MAX_GIF_FRAMES) {
+                throw new Error(`${method}() frames 参数必须是 1~${MAX_GIF_FRAMES} 的整数`);
+            }
+
+            const workspaceRoot = resolve("workspace");
+            const resolvedPath = userPath.startsWith("/") ? resolve(userPath) : resolve(workspaceRoot, userPath);
+            const rel = relative(workspaceRoot, resolvedPath);
+            if (rel.startsWith("..") || resolve(workspaceRoot, rel) !== resolvedPath) {
+                throw new Error(`[vision 安全限制] 路径 "${userPath}" 超出 workspace 范围。`);
+            }
+            if (!existsSync(resolvedPath)) {
+                throw new Error(`文件不存在: ${userPath}`);
+            }
+
+            const rawBuffer = readFileSync(resolvedPath);
+            const ext = resolvedPath.split(".").pop()?.toLowerCase() ?? "";
+            const extMimeMap: Record<string, string> = {
+                jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png",
+                webp: "image/webp", gif: "image/gif", bmp: "image/bmp",
+                tiff: "image/tiff", tif: "image/tiff", avif: "image/avif", svg: "image/svg+xml",
+            };
+            const actualMime = detectImageMime(rawBuffer, extMimeMap[ext] ?? "image/png");
+            const displayPath = rel.replace(/\\/g, "/");
+            const visionConfigs = resolveComponentProfiles("vision");
+
+            if (actualMime === "image/gif" || (actualMime === "image/webp" && isAnimatedWebpBuffer(rawBuffer))) {
+                return describeGif(rawBuffer, actualMime, visionConfigs, {
+                    prompt: customPrompt,
+                    frames,
+                    displayPath,
+                });
+            }
+            const { buffer, mimeType: finalMime } = await ensureSupportedFormat(rawBuffer, actualMime);
+            return describeImages([{ buffer, mimeType: finalMime, displayPath }], visionConfigs, customPrompt);
+        }
+
         if (method === "vision.see" || method === "vision.sees") {
             const first = args[0];
             const hasOptions = first && typeof first === "object" && !Array.isArray(first);
@@ -932,6 +1005,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                 svg: "image/svg+xml",
             };
 
+            const perGifFramesInSees = imagePaths.length <= 2 ? DEFAULT_GIF_FRAMES : 3;
             const loaded = await Promise.all(imagePaths.map(async (userPath) => {
                 if (typeof userPath !== "string" || !userPath.trim()) {
                     throw new Error(`${method}() 图片路径必须是非空字符串`);
@@ -952,19 +1026,73 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
 
                 const rawBuffer = readFileSync(resolvedPath);
                 const ext = resolvedPath.split(".").pop()?.toLowerCase() ?? "";
-                const mimeType = mimeMap[ext] ?? "image/png";
-                const { buffer, mimeType: finalMime } = await ensureSupportedFormat(rawBuffer, mimeType);
+                const actualMime = detectImageMime(rawBuffer, mimeMap[ext] ?? "image/png");
+                const displayPath = rel.replace(/\\/g, "/");
+
+                if (actualMime === "image/gif" || (actualMime === "image/webp" && isAnimatedWebpBuffer(rawBuffer))) {
+                    const maxFrames = method === "vision.sees" ? perGifFramesInSees : DEFAULT_GIF_FRAMES;
+                    try {
+                        const extracted = await extractAnimationFrames(rawBuffer, actualMime, maxFrames);
+                        if (extracted.totalFrames > 1) {
+                            return { kind: "animated" as const, extracted, displayPath };
+                        }
+                        return {
+                            kind: "static" as const,
+                            buffer: extracted.frames[0].buffer,
+                            mimeType: extracted.frames[0].mimeType,
+                            displayPath,
+                        };
+                    } catch {
+                        // 动图抽帧失败时降级到单帧格式处理
+                    }
+                }
+
+                const { buffer, mimeType: finalMime } = await ensureSupportedFormat(rawBuffer, actualMime);
                 return {
+                    kind: "static" as const,
                     buffer,
                     mimeType: finalMime,
-                    displayPath: rel.replace(/\\/g, "/"),
+                    displayPath,
                 };
             }));
 
             if (method === "vision.sees") {
-                return describeImages(loaded, visionConfigs, customPrompt);
+                const expanded: VisionLabeledImageInput[] = [];
+                loaded.forEach((item, inputIdx) => {
+                    const picNum = inputIdx + 1;
+                    if (item.kind === "animated") {
+                        const n = item.extracted.frames.length;
+                        const total = item.extracted.totalFrames;
+                        item.extracted.frames.forEach((f, fIdx) => {
+                            const role = fIdx === 0 ? "首帧" : fIdx === n - 1 ? "末帧" : "中间帧";
+                            expanded.push({
+                                buffer: f.buffer,
+                                mimeType: f.mimeType,
+                                displayPath: item.displayPath,
+                                label: `[图片${picNum}（动图 帧${fIdx + 1}/${n}·${role}，源第${f.frameIndex + 1}/${total}帧）: ${item.displayPath}]`,
+                            });
+                        });
+                    } else {
+                        expanded.push({
+                            buffer: item.buffer,
+                            mimeType: item.mimeType,
+                            displayPath: item.displayPath,
+                            label: `[图片${picNum}: ${item.displayPath}]`,
+                        });
+                    }
+                });
+                return describeImages(expanded, visionConfigs, customPrompt);
             }
-            return Promise.all(loaded.map((item) => describeImage(item.buffer, item.mimeType, visionConfigs, customPrompt)));
+
+            return Promise.all(loaded.map((item) => {
+                if (item.kind === "animated") {
+                    return describeExtractedFrames(item.extracted, visionConfigs, {
+                        prompt: customPrompt,
+                        displayPath: item.displayPath,
+                    });
+                }
+                return describeImage(item.buffer, item.mimeType, visionConfigs, customPrompt);
+            }));
         }
 
         if (method === "memory.searchFacts") {

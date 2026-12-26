@@ -227,7 +227,9 @@ telegram.d.ts — Telegram 平台 API 这是系统注入的 Telegram host proxy 
 ## vision
 modules/vision.d.ts — Vision 视觉模块类型定义 提供图片识别能力，让 Agent 可以"看到"图片并理解其内容。 图片路径限定在 workspace/ 目录下。 vision: VisionModule — 全局可用
 
-- `see`: 单图/逐图独立看图：读取一张或多张图片，返回与输入路径一一对应的描述数组（Promise<string[]>）。 传多张图时每张图单独请求、互不可见；需要跨图对比或关联分析时请改用 vision.sees。
+- `see`: 单图/逐图独立看图：读取一张或多张图片，返回与输入路径一一对应的描述数组（Promise<string[]>）。 传多张图时每张图单独请求、互不可见；跨图对比请用 vision.sees；GIF/动态表情如需指定抽帧数或提问动态过程请用 vision.see_gif（默认也会自动抽 5 帧）。
 - `see`: 单图/逐图自定义看图：用指定 prompt 逐张独立分析图片（多图互不可见），返回与输入路径一一对应的 Promise<string[]>； 需要跨图对比或关联分析时请改用 vision.sees。
 - `sees`: 多图同屏联合看图：把所有图片放入同一个 Vision 请求联合分析（自动按顺序标注 [图片1]、[图片2]…）， 返回单个 Promise<string>（非数组，勿用 const [x] 解构）。适合跨图对比、连续截图拼接、多帧动作等图片间有交互或关联的场景。
 - `sees`: 多图同屏自定义看图：在同一个 Vision 请求中按 prompt 联合分析所有图片（自动标注 [图片1]、[图片2]…，prompt 中可直接按编号指向）， 返回单个 Promise<string>（非数组，勿用 const [x] 解构）。
+- `see_gif`: 动图抽帧联合看图：对 GIF（或动态 WebP）自动按“首帧 + 中间平均 3 帧 + 末帧”抽取关键帧（frames 默认 5，可传 1~16） 并展开为带帧序锚点的多图送入单次 Vision 请求进行分析或回答提问，返回单个 Promise<string>（非数组，无需手动用 ffmpeg 抽帧）。
+- `see_gif`: 动图抽帧配置看图：see_gif(imagePath, { prompt?, frames? }) -> Promise<string>， 默认抽取 5 帧（首帧 + 中间平均 3 帧 + 末帧）同屏分析动图动作、表情变化与文字。

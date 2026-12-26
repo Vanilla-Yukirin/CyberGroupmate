@@ -16,7 +16,9 @@ import { createLogger } from "./logger.js";
 import type { MediaDownloader } from "./media-downloader.js";
 import type { ImageCatalog } from "./image-catalog.js";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { computePerceptualHashes } from "./perceptual-hash.js";
 
 const log = createLogger("vision-processor");
@@ -74,8 +76,73 @@ const DEFAULT_MAX_IMAGES = 3;
 const DEFAULT_MAX_IMAGE_SIZE = 1024;
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 20_000;
 
-/** API 支持的图片 MIME 类型 */
-const SUPPORTED_MIME = new Set(["image/jpeg", "image/png"]);
+/** GIF / 动图默认与最大抽帧数（默认 5：首帧 + 中间平均 3 帧 + 末帧） */
+export const DEFAULT_GIF_FRAMES = 5;
+export const MAX_GIF_FRAMES = 16;
+
+/** API 原生支持直传的图片 MIME 类型（静态 JPEG/PNG/WebP） */
+const SUPPORTED_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+/** 根据二进制文件头魔数识别真实图片 MIME；未命中时回退 fallbackMime */
+export function detectImageMime(buffer: Buffer, fallbackMime = "image/png"): string {
+    if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+        return "image/jpeg";
+    }
+    if (
+        buffer.length >= 8
+        && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47
+        && buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+    ) {
+        return "image/png";
+    }
+    if (buffer.length >= 6) {
+        const gifHdr = buffer.subarray(0, 6).toString("ascii");
+        if (gifHdr === "GIF87a" || gifHdr === "GIF89a") return "image/gif";
+    }
+    if (
+        buffer.length >= 12
+        && buffer.subarray(0, 4).toString("ascii") === "RIFF"
+        && buffer.subarray(8, 12).toString("ascii") === "WEBP"
+    ) {
+        return "image/webp";
+    }
+    if (buffer.length >= 14 && buffer[0] === 0x42 && buffer[1] === 0x4d) {
+        return "image/bmp";
+    }
+    if (
+        buffer.length >= 4
+        && (
+            (buffer[0] === 0x49 && buffer[1] === 0x49 && buffer[2] === 0x2a && buffer[3] === 0x00)
+            || (buffer[0] === 0x4d && buffer[1] === 0x4d && buffer[2] === 0x00 && buffer[3] === 0x2a)
+        )
+    ) {
+        return "image/tiff";
+    }
+    if (buffer.length >= 12 && buffer.subarray(4, 8).toString("ascii") === "ftyp") {
+        const brand = buffer.subarray(8, 12).toString("ascii");
+        if (brand === "avif" || brand === "avis") return "image/avif";
+        if (brand === "heic" || brand === "heix" || brand === "mif1" || brand === "msf1") return "image/heic";
+    }
+    return fallbackMime;
+}
+
+/** 判断 WebP Buffer 是否为多帧动态 WebP（检查 VP8X 动画标志位与 ANIM/ANMF chunk） */
+export function isAnimatedWebpBuffer(buffer: Buffer): boolean {
+    if (detectImageMime(buffer, "") !== "image/webp") return false;
+    let offset = 12;
+    while (offset + 8 <= buffer.length) {
+        const fourCC = buffer.subarray(offset, offset + 4).toString("ascii");
+        const chunkSize = buffer.readUInt32LE(offset + 4);
+        if (fourCC === "VP8X" && chunkSize >= 10 && offset + 8 < buffer.length) {
+            if ((buffer[offset + 8] & 0x02) !== 0) return true;
+        }
+        if (fourCC === "ANIM" || fourCC === "ANMF") return true;
+        const step = 8 + chunkSize + (chunkSize % 2);
+        if (step <= 8 || offset + step > buffer.length) break;
+        offset += step;
+    }
+    return false;
+}
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -135,35 +202,154 @@ async function loadImage(att: MediaAttachment, download: DownloadFn, cache?: Med
     }, fetch);
 }
 
+export interface ExtractedAnimationFrame {
+    buffer: Buffer;
+    mimeType: "image/png";
+    /** 原动图中的 0-based 帧索引 */
+    frameIndex: number;
+}
+
+export interface ExtractedAnimationResult {
+    totalFrames: number;
+    frames: ExtractedAnimationFrame[];
+}
+
 /**
- * 确保图片为 API 支持的格式（JPEG/PNG）
- * 不支持的格式（如 TIFF、WebP、AVIF 等）通过 ffmpeg 转码为 PNG
- * 如果 ffmpeg 不可用，返回原始 buffer（多数 Vision API 支持 WebP）
+ * 从 GIF 或动态 WebP 提取已合并（coalesced）的关键帧 PNG。
+ * 默认按 sampleFrameIndexes(totalFrames, 5) 抽取 5 帧（首帧 + 中间平均 3 帧 + 末帧）。
+ */
+export async function extractAnimationFrames(
+    buffer: Buffer,
+    mimeType: "image/gif" | "image/webp",
+    maxFrames: number = DEFAULT_GIF_FRAMES,
+): Promise<ExtractedAnimationResult> {
+    if (!Number.isInteger(maxFrames) || maxFrames < 1 || maxFrames > MAX_GIF_FRAMES) {
+        throw new Error(`frames 参数必须是 1~${MAX_GIF_FRAMES} 的整数`);
+    }
+    const { execFileSync } = await import("node:child_process");
+    const tempDir = mkdtempSync(join(tmpdir(), "cgm-anim-"));
+    try {
+        const inputPath = join(tempDir, mimeType === "image/webp" ? "input.webp" : "input.gif");
+        writeFileSync(inputPath, buffer);
+        const outPattern = join(tempDir, "frame_%04d.png");
+
+        const runConvert = () => {
+            execFileSync("convert", [
+                inputPath, "-coalesce", "-resize", "1024x1024>", outPattern,
+            ], { timeout: 15000, stdio: "pipe" });
+        };
+        const runFfmpeg = () => {
+            execFileSync("ffmpeg", [
+                "-hide_banner", "-loglevel", "error",
+                "-i", inputPath,
+                "-vsync", "0",
+                "-vf", "scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease",
+                "-frames:v", "300",
+                outPattern,
+            ], { timeout: 15000, stdio: "pipe" });
+        };
+
+        if (mimeType === "image/webp") {
+            try {
+                runConvert();
+            } catch {
+                execFileSync("ffmpeg", [
+                    "-hide_banner", "-loglevel", "error",
+                    "-i", inputPath, "-frames:v", "1", "-update", "1",
+                    join(tempDir, "frame_0000.png"),
+                ], { timeout: 10000, stdio: "pipe" });
+            }
+        } else {
+            try {
+                runFfmpeg();
+            } catch {
+                runConvert();
+            }
+        }
+
+        const files = readdirSync(tempDir).filter((f) => /^frame_\d+\.png$/.test(f)).sort();
+        if (files.length === 0) {
+            throw new Error("未能从动图中提取出任何帧");
+        }
+        const totalFrames = files.length;
+        const picked = sampleFrameIndexes(totalFrames, maxFrames);
+        return {
+            totalFrames,
+            frames: picked.map((idx) => ({
+                buffer: readFileSync(join(tempDir, files[idx])),
+                mimeType: "image/png" as const,
+                frameIndex: idx,
+            })),
+        };
+    } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+    }
+}
+
+/**
+ * 确保图片为 API 支持的格式（静态 JPEG/PNG/WebP 直传；先按二进制魔数纠正真实 MIME）
+ * 动态 WebP、GIF（单图路径）或冷门格式（TIFF/BMP/AVIF 等）提取首帧转 PNG
  */
 export async function ensureSupportedFormat(
     buffer: Buffer,
     mimeType: string,
 ): Promise<{ buffer: Buffer; mimeType: string }> {
-    if (SUPPORTED_MIME.has(mimeType)) return { buffer, mimeType };
-    log.debug("转码不支持的图片格式", { from: mimeType, to: "image/png" });
+    const actualMime = detectImageMime(buffer, mimeType);
+    if (actualMime === "image/jpeg" || actualMime === "image/png") {
+        return { buffer, mimeType: actualMime };
+    }
+    if (actualMime === "image/webp") {
+        if (!isAnimatedWebpBuffer(buffer)) {
+            return { buffer, mimeType: "image/webp" };
+        }
+        try {
+            const extracted = await extractAnimationFrames(buffer, "image/webp", 1);
+            return { buffer: extracted.frames[0].buffer, mimeType: "image/png" };
+        } catch (err) {
+            log.warn("动态 WebP 首帧提取失败，使用原始格式", { error: String(err).slice(0, 200) });
+            return { buffer, mimeType: "image/webp" };
+        }
+    }
+    if (SUPPORTED_MIME.has(actualMime)) return { buffer, mimeType: actualMime };
+
+    log.debug("转码不支持的图片格式", { from: actualMime, to: "image/png" });
+    const tempDir = mkdtempSync(join(tmpdir(), "cgm-img-"));
     try {
         const { execFileSync } = await import("node:child_process");
-        // ffmpeg: 从 stdin 读取, 输出 png 到 stdout
-        const converted = execFileSync("ffmpeg", [
-            "-hide_banner", "-loglevel", "error",
-            "-f", "image2pipe", "-i", "pipe:0",
-            "-f", "image2", "-c:v", "png",
-            "pipe:1",
-        ], {
-            input: buffer,
-            maxBuffer: 20 * 1024 * 1024, // 20MB
-            timeout: 10000,
-        });
-        return { buffer: Buffer.from(converted), mimeType: "image/png" };
+        const ext = actualMime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "img";
+        const inPath = join(tempDir, `in.${ext}`);
+        writeFileSync(inPath, buffer);
+        try {
+            const converted = execFileSync("ffmpeg", [
+                "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-frames:v", "1", "-update", "1",
+                "-f", "image2", "-c:v", "png",
+                "pipe:1",
+            ], {
+                maxBuffer: 20 * 1024 * 1024,
+                timeout: 10000,
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            if (converted.length > 0) {
+                return { buffer: Buffer.from(converted), mimeType: "image/png" };
+            }
+        } catch {
+            const converted = execFileSync("convert", [`${inPath}[0]`, "png:-"], {
+                maxBuffer: 20 * 1024 * 1024,
+                timeout: 10000,
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+            if (converted.length > 0) {
+                return { buffer: Buffer.from(converted), mimeType: "image/png" };
+            }
+        }
+        return { buffer, mimeType: actualMime };
     } catch (err) {
-        log.warn("ffmpeg 转码失败，使用原始格式", { from: mimeType, error: String(err).slice(0, 200) });
-        // 降级：直接使用原始 buffer（多数 Vision API 支持 WebP）
-        return { buffer, mimeType };
+        log.warn("图片转码失败，使用原始格式", { from: actualMime, error: String(err).slice(0, 200) });
+        return { buffer, mimeType: actualMime };
+    } finally {
+        rmSync(tempDir, { recursive: true, force: true });
     }
 }
 
@@ -809,6 +995,8 @@ async function processSingleSticker(
 
         // 动态贴纸：抽帧后多帧识别；静态贴纸：单图识别
         let frames: Array<{ buffer: Buffer; mimeType: string }>;
+        let effectivelyAnimated = animated;
+        let effectiveLabel = label;
         if (animated) {
             // The WebM renderer already respects Buffer slices, so avoid copying sticker payloads.
             frames = (await extractAnimatedStickerFrames(
@@ -817,10 +1005,33 @@ async function processSingleSticker(
                 maxFrames,
             )).map((buffer) => ({ buffer, mimeType: "image/png" }));
         } else {
-            const { buffer, mimeType } = await ensureSupportedFormat(rawBuffer, sticker.mimeType ?? "image/webp");
-            frames = [{ buffer, mimeType }];
+            const actualMime = detectImageMime(rawBuffer, sticker.mimeType ?? "image/webp");
+            if (actualMime === "image/gif" || (actualMime === "image/webp" && isAnimatedWebpBuffer(rawBuffer))) {
+                if (maxFrames <= 0) {
+                    return {
+                        index: sticker.messageIndex,
+                        description: sticker.emoji
+                            ? `[🎭 动态贴纸: ${sticker.emoji}]`
+                            : "[🎭 动态贴纸]",
+                    };
+                }
+                try {
+                    const extracted = await extractAnimationFrames(rawBuffer, actualMime, DEFAULT_GIF_FRAMES);
+                    frames = extracted.frames;
+                    if (extracted.totalFrames > 1) {
+                        effectivelyAnimated = true;
+                        effectiveLabel = "动态贴纸";
+                    }
+                } catch {
+                    const { buffer, mimeType } = await ensureSupportedFormat(rawBuffer, actualMime);
+                    frames = [{ buffer, mimeType }];
+                }
+            } else {
+                const { buffer, mimeType } = await ensureSupportedFormat(rawBuffer, actualMime);
+                frames = [{ buffer, mimeType }];
+            }
         }
-        const result = await describeSticker(frames, animated, visionLlmConfigs, sticker.emoji);
+        const result = await describeSticker(frames, effectivelyAnimated, visionLlmConfigs, sticker.emoji);
 
         // 写入缓存 (vision_cache mode)
         if (mode === "vision_cache" && stickerCache) {
@@ -831,7 +1042,7 @@ async function processSingleSticker(
         const emojiTag = formatEmojiTag(result.emojis.length > 0 ? result.emojis : (result.emoji ?? sticker.emoji));
         return {
             index: sticker.messageIndex,
-            description: `[🎭 ${label}${emojiTag}: ${result.description}]`,
+            description: `[🎭 ${effectiveLabel}${emojiTag}: ${result.description}]`,
         };
     } catch (err) {
         log.warn("Sticker 识别失败，降级为 emoji", { uniqueFileId: sticker.uniqueFileId, animated, error: String(err) });
@@ -901,6 +1112,8 @@ export interface VisionLabeledImageInput {
     mimeType: string;
     /** 用于 [图片N: displayPath] 文本锚点展示的相对路径 */
     displayPath?: string;
+    /** 可选显式覆写锚点标签（例如动图展开帧标签） */
+    label?: string;
 }
 
 /**
@@ -919,9 +1132,9 @@ export async function describeImages(
     const imageParts: ImagePart[] = images.map((img, idx) => {
         const num = idx + 1;
         const b64 = img.buffer.toString("base64");
-        const label = img.displayPath
+        const label = img.label ?? (img.displayPath
             ? `[图片${num}: ${img.displayPath}]`
-            : `[图片${num}]`;
+            : `[图片${num}]`);
         return {
             url: `data:${img.mimeType};base64,${b64}`,
             label,
@@ -935,7 +1148,9 @@ export async function describeImages(
             ? `你将看到 1 张图片，紧跟在标签 [图片1] 之后。\n\n${trimmedPrompt}`
             : "你将看到 1 张图片，紧跟在标签 [图片1] 之后。请具体而详细地描述 [图片1] 的内容。如图中有文字/代码，尽你所能给出完整内容。";
     } else {
-        const header = `你将同时看到 ${images.length} 张图片，每张图片紧跟在各自的编号标签（[图片1] 至 [图片${images.length}]）之后。涉及具体图片时请明确使用 [图片1]、[图片2] 等编号区分指向，不要把不同图片的特征混为一谈。`;
+        const hasCustomLabels = images.some((img) => Boolean(img.label));
+        const rangeHint = hasCustomLabels ? "" : `（[图片1] 至 [图片${images.length}]）`;
+        const header = `你将同时看到 ${images.length} 张图片，每张图片紧跟在各自的编号标签${rangeHint}之后。涉及具体图片时请明确使用 [图片1]、[图片2] 等编号区分指向，不要把不同图片的特征混为一谈。`;
         userContent = trimmedPrompt
             ? `${header}\n\n${trimmedPrompt}`
             : `${header}\n\n请按编号说明每张图片的主要内容，并指出它们之间的关联、异同或衔接关系。如图中有文字/代码，尽你所能给出完整内容。`;
@@ -955,6 +1170,91 @@ export async function describeImages(
         noVisionDegrade: true,
     });
     return normalizeVisionDescription(response.content, false);
+}
+
+export interface DescribeGifOptions {
+    prompt?: string;
+    /** 抽帧数（1~16），默认 5（首帧 + 中间平均 3 帧 + 末帧） */
+    frames?: number;
+    displayPath?: string;
+}
+
+/**
+ * 将已抽取的动图关键帧展开为带时序锚点的多图，单次调用 Vision LLM 分析或回答提问。
+ */
+export async function describeExtractedFrames(
+    extracted: ExtractedAnimationResult,
+    visionConfigs: LLMConfig[],
+    options?: Pick<DescribeGifOptions, "prompt" | "displayPath">,
+): Promise<string> {
+    const { totalFrames, frames } = extracted;
+    if (frames.length === 0) {
+        throw new Error("describeExtractedFrames 至少需要 1 帧");
+    }
+
+    const n = frames.length;
+    const imageParts: ImagePart[] = frames.map((f, idx) => {
+        const srcNum = f.frameIndex + 1;
+        let tagCore: string;
+        if (n === 1) {
+            tagCore = `帧1/1（源第${srcNum}/${totalFrames}帧）`;
+        } else {
+            const role = idx === 0 ? "首帧" : idx === n - 1 ? "末帧" : "中间帧";
+            tagCore = `帧${idx + 1}/${n}·${role}，源第${srcNum}/${totalFrames}帧`;
+        }
+        const label = options?.displayPath ? `[${tagCore} | ${options.displayPath}]` : `[${tagCore}]`;
+        return {
+            url: `data:${f.mimeType};base64,${f.buffer.toString("base64")}`,
+            label,
+        };
+    });
+
+    const trimmedPrompt = options?.prompt?.trim();
+    let userContent: string;
+    if (n > 1) {
+        const midPart = n > 2 ? `中间均匀采样 ${n - 2} 帧，` : "";
+        const header = `你将看到从同一张动图（原图共 ${totalFrames} 帧）按时间顺序抽取的 ${n} 个关键帧：[帧1/${n}] 为首帧，${midPart}[帧${n}/${n}] 为末帧，每张帧图紧跟在各自标签之后。请把它们作为同一段连续动态画面来理解动作过程、表情/状态变化、画面细节与文字，不要误当成多张彼此无关的图片。`;
+        userContent = trimmedPrompt
+            ? `${header}\n\n${trimmedPrompt}`
+            : `${header}\n\n请详细描述该动图的画面主体、从首帧到末帧的动作或状态变化、表情细节，以及图中出现的完整文字内容。`;
+    } else {
+        const header = `你将看到 1 张动图抽帧画面（原图共 ${totalFrames} 帧，紧跟在标签 [帧1/1] 之后）。`;
+        userContent = trimmedPrompt
+            ? `${header}\n\n${trimmedPrompt}`
+            : `${header}\n\n请具体而详细地描述画面内容。如图中有文字/代码，尽你所能给出完整内容。`;
+    }
+
+    const messages: ChatMessage[] = [
+        {
+            role: "user",
+            content: userContent,
+            imageParts,
+        },
+    ];
+
+    const response = await callLLMWithFallback(messages, visionConfigs, {
+        caller: "vision",
+        timeoutMs: resolveComponentTimeout("vision"),
+        noVisionDegrade: true,
+    });
+    return normalizeVisionDescription(response.content, false);
+}
+
+/**
+ * 抽取 GIF（或动态 WebP）关键帧（默认 5 帧：首帧 + 中间平均 3 帧 + 末帧）并展开为多图送入单次 Vision 请求。
+ */
+export async function describeGif(
+    rawBuffer: Buffer,
+    mimeType: "image/gif" | "image/webp",
+    visionConfigs: LLMConfig[],
+    options?: DescribeGifOptions,
+): Promise<string> {
+    const targetFrames = options?.frames ?? DEFAULT_GIF_FRAMES;
+    const extracted = await extractAnimationFrames(rawBuffer, mimeType, targetFrames);
+    return describeExtractedFrames(extracted, visionConfigs, {
+        prompt: options?.prompt,
+        displayPath: options?.displayPath,
+    });
 }
 
 /**

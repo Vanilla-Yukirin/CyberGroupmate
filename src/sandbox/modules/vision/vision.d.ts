@@ -17,10 +17,19 @@ interface VisionSeeOptions {
     prompt?: string;
 }
 
+/** vision.see_gif 的可选配置 */
+interface VisionSeeGifOptions extends VisionSeeOptions {
+    /**
+     * 抽帧数量（1~16 的整数）。默认 5（首帧 + 中间平均 3 帧 + 末帧）。
+     * 若动图总帧数少于该值，则取全部帧。
+     */
+    frames?: number;
+}
+
 interface VisionModule {
     /**
      * 单图/逐图独立看图：读取一张或多张图片，返回与输入路径一一对应的描述数组（Promise<string[]>）。
-     * 传多张图时每张图单独请求、互不可见；需要跨图对比或关联分析时请改用 vision.sees。
+     * 传多张图时每张图单独请求、互不可见；跨图对比请用 vision.sees；GIF/动态表情如需指定抽帧数或提问动态过程请用 vision.see_gif（默认也会自动抽 5 帧）。
      *
      * @param imagePaths - 图片文件路径（支持绝对路径或相对于 workspace/ 的相对路径），可传入多个参数
      * @returns 每张图片的详细文字描述数组（与输入路径一一对应）
@@ -99,6 +108,41 @@ interface VisionModule {
      * console.log(action);
      */
     sees(options: VisionSeeOptions, ...imagePaths: string[]): Promise<string>;
+
+    /**
+     * 动图抽帧联合看图：对 GIF（或动态 WebP）自动按“首帧 + 中间平均 3 帧 + 末帧”抽取关键帧（frames 默认 5，可传 1~16）
+     * 并展开为带帧序锚点的多图送入单次 Vision 请求进行分析或回答提问，返回单个 Promise<string>（非数组，无需手动用 ffmpeg 抽帧）。
+     *
+     * @param imagePath - GIF 或动态 WebP 文件路径（支持绝对路径或相对于 workspace/ 的相对路径）
+     * @param prompt - 可选分析指令或提问（不传时默认描述主体、首帧到末帧的动作变化与文字）
+     * @param frames - 可选抽帧数（1~16 整数，默认 5：首帧 + 中间平均 3 帧 + 末帧）
+     * @returns 动图多帧联合分析结果的单个字符串（非数组）
+     *
+     * @example
+     * // 默认抽取 5 帧分析 GIF 表情包动作与文字
+     * const desc = await vision.see_gif("Downloads/sticker.gif");
+     * console.log(desc);
+     *
+     * @example
+     * // 针对 GIF 提问并自定义抽帧数
+     * const answer = await vision.see_gif("Downloads/anim.gif", "角色最后做出了什么表情？", 7);
+     * console.log(answer);
+     */
+    see_gif(imagePath: string, prompt?: string, frames?: number): Promise<string>;
+
+    /**
+     * 动图抽帧配置看图：see_gif(imagePath, { prompt?, frames? }) -> Promise<string>，
+     * 默认抽取 5 帧（首帧 + 中间平均 3 帧 + 末帧）同屏分析动图动作、表情变化与文字。
+     *
+     * @param imagePath - GIF 或动态 WebP 文件路径
+     * @param options - 分析配置（支持 prompt 和 frames 字段，frames 默认 5）
+     * @returns 动图多帧联合分析结果的单个字符串（非数组）
+     *
+     * @example
+     * const answer = await vision.see_gif("Downloads/anim.gif", { prompt: "描述动作变化", frames: 5 });
+     * console.log(answer);
+     */
+    see_gif(imagePath: string, options: VisionSeeGifOptions): Promise<string>;
 }
 
 declare const vision: VisionModule;

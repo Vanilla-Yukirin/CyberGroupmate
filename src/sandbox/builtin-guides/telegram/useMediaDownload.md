@@ -24,9 +24,16 @@ fs.writeFileBinary("workspace/Downloads/photo.jpg", data.buffer);
 
 ## GIF / 短视频分析：避免 60 秒超时
 
-GIF 和短视频分析（用 ffmpeg 抽帧）如果帧数过多会超时。遵循以下策略：
+### GIF / 动态 WebP：直接用 `vision.see_gif`（无需手动 ffmpeg）
 
-### 默认策略：抽 4-6 帧
+下载到本地的 `.gif` 或动态 `.webp` 直接调用 `vision.see_gif`，默认自动按“首帧 + 中间平均 3 帧 + 末帧”抽取 5 帧展开送入单次视觉分析，也可自定义 `frames`（1~16）：
+
+```typescript
+const desc = await vision.see_gif("Downloads/animation.gif", "简要描述这个角色在做什么动作", 5);
+console.log(desc);
+```
+
+### 短视频（MP4 / WebM）：默认策略抽 4-6 帧
 
 ```typescript
 // 使用 shell 调用 ffmpeg 抽关键帧，控制在 4-6 帧
